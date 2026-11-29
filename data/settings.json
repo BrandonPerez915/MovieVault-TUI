@@ -5,7 +5,8 @@
   "default_tab": "tab-home",
   "page_size": 10,
   "tmdb_fallback": true,
+  "home_search_tmdb_only": false,
   "public_activity": true,
   "remember_session": true,
-  "last_username": "brandon"
+  "last_username": "admin"
 }

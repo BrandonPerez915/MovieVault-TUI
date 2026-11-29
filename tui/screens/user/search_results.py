@@ -8,7 +8,7 @@ and gracefully informs the user when the catalog was enriched with new
 movies from TMDB.
 """
 
-from typing import Dict
+from typing import Dict, List
 
 from textual import on, work
 from textual.app import ComposeResult
@@ -21,6 +21,7 @@ from textual.worker import get_current_worker
 from services.CatalogService import MovieSummary
 from services.QueryService import QueryResult, execute_query
 from services.SettingsService import SettingsService
+from services.TMDBService import TMDBService
 from tui.screens.user.movie_detail import MovieDetailScreen
 from tui.toast import show_success_toast
 from tui.widgets.movie_card import MovieCard
@@ -40,11 +41,13 @@ class SearchResultsScreen(Screen):
         query_id: str,
         params: Dict[str, str],
         breadcrumb: str = "Search results",
+        tmdb_only: bool = False,
     ) -> None:
         super().__init__()
         self._query_id = query_id
         self._params = dict(params)
         self._breadcrumb = breadcrumb
+        self._tmdb_only = bool(tmdb_only)
         self._page = max(1, int(self._params.get("page") or "1"))
 
     def compose(self) -> ComposeResult:
@@ -67,10 +70,97 @@ class SearchResultsScreen(Screen):
         self._page = max(1, page)
         self._params["page"] = str(self._page)
         state = self.query_one("#search-state-msg", StateMessage)
+        if self._tmdb_only:
+            state.show_loading("Querying TMDB directly...")
+            self._execute_tmdb_search_worker(
+                self._params.get("title", ""),
+                self._page,
+            )
+            return
         state.show_loading(
             "Querying catalog (if no local matches exist, TMDB will be searched)..."
         )
         self._execute_search_worker(self._query_id, dict(self._params))
+
+    @work(thread=True, exclusive=True)
+    def _execute_tmdb_search_worker(self, query_text: str, page: int) -> None:
+        worker = get_current_worker()
+        tmdb = TMDBService()
+        summaries: List[MovieSummary] = []
+        total_results = 0
+        error_msg = ""
+        try:
+            if not tmdb.is_configured:
+                error_msg = "TMDB token is not configured in .env."
+            else:
+                clean = (query_text or "").strip()
+                if clean:
+                    data = tmdb.get_json(
+                        "/search/movie",
+                        params={"query": clean, "include_adult": "false", "page": max(1, page)},
+                    )
+                else:
+                    data = tmdb.get_json("/movie/popular", params={"page": max(1, page)})
+                raw_results = data.get("results", []) or []
+                total_results = int(data.get("total_results") or len(raw_results))
+                page_size = SettingsService().page_size
+                for m in raw_results[:page_size]:
+                    rel = str(m.get("release_date") or "")
+                    yr = int(rel[:4]) if len(rel) >= 4 and rel[:4].isdigit() else 0
+                    vote_avg = float(m.get("vote_average") or 0.0)
+                    summaries.append(
+                        MovieSummary(
+                            movie_id=str(m.get("id") or m.get("title") or ""),
+                            title=str(m.get("title") or "Untitled"),
+                            release_year=yr,
+                            rating=round(vote_avg / 2.0, 2) if vote_avg > 0 else 0.0,
+                            poster_url=tmdb.build_image_url(m.get("poster_path"), "w185"),
+                            genres=[],
+                        )
+                    )
+        except Exception as exc:
+            error_msg = f"TMDB search error: {exc}"
+
+        if not worker.is_cancelled:
+            self.app.call_from_thread(
+                self._render_tmdb_search_result,
+                summaries,
+                total_results,
+                error_msg,
+            )
+
+    def _render_tmdb_search_result(
+        self,
+        summaries: List[MovieSummary],
+        total_results: int,
+        error_msg: str,
+    ) -> None:
+        state = self.query_one("#search-state-msg", StateMessage)
+        banner = self.query_one("#search-summary-banner", Static)
+        grid = self.query_one("#search-results-grid", MovieGrid)
+        page_size = SettingsService().page_size
+
+        grid.set_movies(
+            summaries,
+            page=self._page,
+            total=total_results,
+            page_size=page_size,
+        )
+        if error_msg:
+            banner.update("")
+            state.show_error(error_msg)
+            return
+        if not summaries:
+            banner.update("")
+            state.show_empty(
+                "No matching movies found on TMDB.",
+                "Try a different title or check your spelling.",
+            )
+            return
+        state.clear_state()
+        banner.update(
+            f"[bold #79c0ff]TMDB Direct Search[/] — {total_results:,} total match(es)"
+        )
 
     @work(thread=True, exclusive=True)
     def _execute_search_worker(self, query_id: str, params: Dict[str, str]) -> None:

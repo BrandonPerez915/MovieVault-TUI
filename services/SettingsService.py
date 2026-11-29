@@ -21,6 +21,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "default_tab": "tab-home",
     "page_size": 10,
     "tmdb_fallback": True,
+    "home_search_tmdb_only": False,
     "public_activity": True,
     "remember_session": True,
     "last_username": "",
@@ -111,6 +112,10 @@ class SettingsService:
     @property
     def tmdb_fallback(self) -> bool:
         return bool(self._data.get("tmdb_fallback", True))
+
+    @property
+    def home_search_tmdb_only(self) -> bool:
+        return bool(self._data.get("home_search_tmdb_only", False))
 
     @property
     def public_activity(self) -> bool:

@@ -188,6 +188,17 @@ class SettingsScreen(Screen[bool]):
                                     classes="settings-hint",
                                 )
                             yield Switch(value=settings.tmdb_fallback, id="switch-tmdb-fallback")
+                        with Horizontal(classes="settings-row"):
+                            with Vertical(classes="settings-label-col"):
+                                yield Label("Home Search via TMDB Only", classes="settings-label")
+                                yield Static(
+                                    "[dim]Query TMDB directly from the Home search bar instead of local MongoDB.[/]",
+                                    classes="settings-hint",
+                                )
+                            yield Switch(
+                                value=settings.home_search_tmdb_only,
+                                id="switch-home-search-tmdb-only",
+                            )
 
                     # Section 4: Privacy & Account
                     with Vertical(classes="settings-section"):
@@ -282,6 +293,14 @@ class SettingsScreen(Screen[bool]):
         state = "enabled" if event.value else "disabled"
         show_info_toast(self, f"TMDB auto-enrich {state}")
 
+    @on(Switch.Changed, "#switch-home-search-tmdb-only")
+    def _on_home_search_tmdb_only_toggled(self, event: Switch.Changed) -> None:
+        if not self._ready or self._suppress_events:
+            return
+        SettingsService().set("home_search_tmdb_only", bool(event.value))
+        state = "enabled" if event.value else "disabled"
+        show_info_toast(self, f"Home search TMDB-only mode {state}")
+
     @on(Switch.Changed, "#switch-public-activity")
     def _on_public_activity_toggled(self, event: Switch.Changed) -> None:
         if not self._ready or self._suppress_events:
@@ -331,6 +350,7 @@ class SettingsScreen(Screen[bool]):
             self.query_one("#select-default-tab", Select).value = "tab-home"
             self.query_one("#select-page-size", Select).value = "10"
             self.query_one("#switch-tmdb-fallback", Switch).value = True
+            self.query_one("#switch-home-search-tmdb-only", Switch).value = False
             self.query_one("#switch-public-activity", Switch).value = True
             self.query_one("#switch-remember-session", Switch).value = True
         finally:
