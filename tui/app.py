@@ -15,13 +15,13 @@ from textual.app import App
 from textual.binding import Binding
 
 from databases.mongodb import MongoConnection
-from services.AuthService import AuthService
-from services.CatalogService import CatalogService
-from services.PosterService import PosterService
-from services.SettingsService import SettingsService
-from tui.screens.admin import AdminScreen
-from tui.screens.auth import AuthScreen
-from tui.screens.user.home import HomeScreen
+from services.user.AuthService import AuthService
+from services.movies.CatalogService import CatalogService
+from services.movies.PosterService import PosterService
+from services.user.SettingsService import SettingsService
+from tui.features.admin import AdminScreen
+from tui.features.auth import AuthScreen
+from tui.features.user import HomeScreen
 
 
 class MovieVaultApp(App):
