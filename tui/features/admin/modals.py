@@ -7,18 +7,26 @@ Provides:
 """
 
 from datetime import datetime
+import re
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from bson import ObjectId
-from textual import on
+from rich.markup import escape as rich_escape
+from textual import events, on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.events import Click
+from textual.message import Message
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Static, TextArea
+from textual.timer import Timer
+from textual.widgets import Button, Input, Label, ListItem, ListView, Static, TextArea
+from textual.worker import get_current_worker
 
 from databases.mongodb import MongoConnection
+from services.movies.CatalogService import CatalogService
 from services.user.AuthService import AuthService
+from tui.features.user.feed.modals import _truncate_movie_title
 from tui.shared.modals.common import ConfirmModal
 from tui.shared.widgets.toast import show_error_toast, show_success_toast
 from tui.shared.widgets.poster import PosterImage
@@ -400,3 +408,284 @@ class AdminEntityDetailModal(ModalScreen[Optional[str]]):
     @on(Button.Pressed, "#btn-admin-entity-close")
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+class _AdminListMovieRow(Horizontal):
+    """Row inside AdminUserListModal with movie title and red '✕' remove button."""
+
+    class RemoveMovie(Message):
+        def __init__(self, idx: int) -> None:
+            super().__init__()
+            self.idx = idx
+
+    def __init__(self, idx: int, title: str, year: int) -> None:
+        super().__init__(classes="ac-removable-row")
+        self._idx = idx
+        self._title = title
+        self._year = year
+
+    def compose(self) -> ComposeResult:
+        yr = str(self._year) if self._year else "—"
+        yield Static(f"[bold]{rich_escape(self._title)}[/] [dim]({yr})[/]", classes="ac-row-label")
+        rm = Static("[bold #f85149]✕[/]", classes="ac-row-remove")
+        rm.tooltip = f"Remove {self._title} from list"
+        yield rm
+
+    @on(Click, ".ac-row-remove")
+    def _on_remove_clicked(self, event: Click) -> None:
+        event.stop()
+        self.post_message(self.RemoveMovie(self._idx))
+
+
+class AdminUserListModal(ModalScreen[bool]):
+    """Modal for admins to inspect and edit a user's list (name, description, add/remove movies)."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=True),
+    ]
+
+    def __init__(
+        self,
+        user_id: ObjectId,
+        username: str,
+        list_name: str,
+        description: str,
+        movies: List[Dict[str, Any]],
+    ) -> None:
+        super().__init__()
+        self._user_id = user_id
+        self._username = username
+        self._orig_name = list_name
+        self._description = description
+        # Each entry: {"id": ObjectId|None, "title": str, "release_year": int}
+        self._movies: List[Dict[str, Any]] = list(movies)
+        self._debounce_timer: Optional[Timer] = None
+        self._suppress_debounce: bool = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="admin-user-list-modal-card", classes="modal-card"):
+            yield Static(
+                f"[bold #58a6ff]EDIT LIST[/]  [dim]•[/]  [bold #d2a8ff]@{rich_escape(self._username)}[/]",
+                classes="panel-heading",
+            )
+            with VerticalScroll(id="admin-list-modal-body"):
+                yield Label("List Name:", classes="field-label")
+                yield Input(value=self._orig_name, placeholder="List name...", id="inp-admin-list-name")
+
+                yield Label("Description:", classes="field-label")
+                yield Input(
+                    value=self._description,
+                    placeholder="Optional description...",
+                    id="inp-admin-list-desc",
+                )
+
+                yield Label("Add Movie to List:", classes="field-label")
+                with Horizontal(id="admin-list-add-row"):
+                    yield Input(
+                        placeholder="Type movie title to search & add...",
+                        id="inp-admin-list-add-movie",
+                    )
+                    yield Button("+ Add", variant="primary", id="btn-admin-list-add-movie")
+
+                yield Static(
+                    f"MOVIES IN LIST ({len(self._movies)})",
+                    id="admin-list-movies-heading",
+                    classes="panel-heading",
+                )
+                yield VerticalScroll(id="admin-list-movies-scroll")
+
+            with Horizontal(id="admin-list-modal-actions", classes="modal-actions"):
+                yield Button("Save Changes", variant="success", id="btn-admin-list-save")
+                yield Button("Cancel [Esc]", variant="default", id="btn-admin-list-cancel")
+
+        yield ListView(id="admin-list-suggestions", classes="filter-suggestions-list")
+
+    def on_mount(self) -> None:
+        self.query_one("#admin-list-suggestions", ListView).display = False
+        self._render_movies()
+
+    def _hide_suggestions(self) -> None:
+        try:
+            self.query_one("#admin-list-suggestions", ListView).display = False
+        except Exception:
+            pass
+
+    @on(events.DescendantFocus)
+    def _on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        lv = self.query_one("#admin-list-suggestions", ListView)
+        if not lv.display:
+            return
+        add_inp = self.query_one("#inp-admin-list-add-movie", Input)
+        if event.widget is add_inp or event.widget is lv or lv in event.widget.ancestors:
+            return
+        lv.display = False
+
+    @on(Input.Changed, "#inp-admin-list-add-movie")
+    def _on_add_movie_changed(self, event: Input.Changed) -> None:
+        if self._suppress_debounce:
+            return
+        if self.focused is not event.input:
+            return
+        if self._debounce_timer is not None:
+            self._debounce_timer.stop()
+        q = event.value.strip()
+        if not q:
+            self._hide_suggestions()
+            return
+        self._debounce_timer = self.set_timer(0.4, lambda: self._search_movies_worker(q))
+
+    @work(thread=True, exclusive=True, group="admin-list-movie-search")
+    def _search_movies_worker(self, query: str) -> None:
+        worker = get_current_worker()
+        items: List[Tuple[str, str]] = []
+        try:
+            mongo = MongoConnection()
+            db = mongo.database if mongo.initialized else None
+            if db is not None:
+                for m in CatalogService().search_movies_local(db, query, limit=8):
+                    yr = str(m.release_year) if m.release_year else "—"
+                    rt = f"★ {m.rating:.1f}" if m.rating else "★ —"
+                    short_t = _truncate_movie_title(m.title)
+                    items.append((m.title, f"{short_t} [dim]({yr})[/]  [bold #f0883e]{rt}[/]"))
+        except Exception:
+            pass
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._render_suggestions, items)
+
+    def _render_suggestions(self, items: List[Tuple[str, str]]) -> None:
+        lv = self.query_one("#admin-list-suggestions", ListView)
+        inp = self.query_one("#inp-admin-list-add-movie", Input)
+        lv.clear()
+        if not items or self.focused is not inp:
+            lv.display = False
+            return
+        for full_val, markup in items:
+            lv.append(ListItem(Label(markup), name=full_val))
+        reg = inp.region
+        lv.styles.width = max(24, reg.width)
+        lv.styles.offset = (reg.x, reg.y + reg.height)
+        lv.display = True
+
+    @on(ListView.Selected, "#admin-list-suggestions")
+    def _on_suggestion_selected(self, event: ListView.Selected) -> None:
+        chosen = event.item.name or ""
+        inp = self.query_one("#inp-admin-list-add-movie", Input)
+        if chosen:
+            self._suppress_debounce = True
+            try:
+                inp.value = chosen
+            finally:
+                self._suppress_debounce = False
+            inp.focus()
+        self._hide_suggestions()
+
+    def _render_movies(self) -> None:
+        self.query_one("#admin-list-movies-heading", Static).update(
+            f"MOVIES IN LIST ({len(self._movies)})"
+        )
+        box = self.query_one("#admin-list-movies-scroll", VerticalScroll)
+        box.remove_children()
+        if not self._movies:
+            box.mount(Static("[dim]No movies in this list yet.[/]", classes="ac-list-empty"))
+            return
+        for idx, m in enumerate(self._movies):
+            box.mount(
+                _AdminListMovieRow(
+                    idx=idx,
+                    title=str(m.get("title") or "Untitled"),
+                    year=int(m.get("release_year") or 0),
+                )
+            )
+
+    @on(_AdminListMovieRow.RemoveMovie)
+    def _on_remove_movie(self, event: _AdminListMovieRow.RemoveMovie) -> None:
+        if 0 <= event.idx < len(self._movies):
+            removed = self._movies.pop(event.idx)
+            self._render_movies()
+            show_success_toast(self.app, f"Removed '{removed.get('title')}' (click Save to apply).")
+
+    @on(Button.Pressed, "#btn-admin-list-add-movie")
+    def _on_add_movie_pressed(self) -> None:
+        self._hide_suggestions()
+        inp = self.query_one("#inp-admin-list-add-movie", Input)
+        title_q = inp.value.strip()
+        if not title_q:
+            show_error_toast(self.app, "Enter a movie title to add.")
+            return
+        mongo = MongoConnection()
+        db = mongo.database if mongo.initialized else None
+        if db is None:
+            show_error_toast(self.app, "MongoDB is not connected.")
+            return
+        doc = db["movies"].find_one(
+            {"title": {"$regex": f"^{re.escape(title_q)}$", "$options": "i"}},
+            {"_id": 1, "title": 1, "release_year": 1},
+        )
+        if doc is None:
+            doc = db["movies"].find_one(
+                {"title": {"$regex": re.escape(title_q), "$options": "i"}},
+                {"_id": 1, "title": 1, "release_year": 1},
+            )
+        if doc is None:
+            show_error_toast(self.app, f"Movie '{title_q}' not found in MongoDB.")
+            return
+        existing_titles = {str(m.get("title") or "").lower() for m in self._movies}
+        if str(doc.get("title") or "").lower() in existing_titles:
+            show_error_toast(self.app, f"'{doc.get('title')}' is already in this list.")
+            return
+        self._movies.append(
+            {
+                "id": doc["_id"],
+                "title": str(doc.get("title") or ""),
+                "release_year": int(doc.get("release_year") or 0),
+            }
+        )
+        self._suppress_debounce = True
+        try:
+            inp.value = ""
+        finally:
+            self._suppress_debounce = False
+        self._render_movies()
+        show_success_toast(self.app, f"Added '{doc.get('title')}' (click Save to apply).")
+
+    @on(Button.Pressed, "#btn-admin-list-save")
+    def _on_save_pressed(self) -> None:
+        new_name = self.query_one("#inp-admin-list-name", Input).value.strip()
+        new_desc = self.query_one("#inp-admin-list-desc", Input).value.strip()
+        if not new_name:
+            show_error_toast(self.app, "List name cannot be empty.")
+            return
+        mongo = MongoConnection()
+        db = mongo.database if mongo.initialized else None
+        if db is None:
+            show_error_toast(self.app, "MongoDB is not connected.")
+            return
+        movies_payload = [
+            {
+                "id": m["id"],
+                "title": m["title"],
+            }
+            if m.get("id") is not None
+            else {"title": m["title"]}
+            for m in self._movies
+        ]
+        try:
+            db["users"].update_one(
+                {"_id": self._user_id, "lists.name": self._orig_name},
+                {
+                    "$set": {
+                        "lists.$.name": new_name,
+                        "lists.$.description": new_desc,
+                        "lists.$.movies": movies_payload,
+                        "lists.$.updated_at": datetime.utcnow(),
+                    }
+                },
+            )
+            show_success_toast(self.app, f"List '{new_name}' updated.")
+            self.dismiss(True)
+        except Exception as exc:
+            show_error_toast(self.app, f"Failed to save list: {exc}")
+
+    @on(Button.Pressed, "#btn-admin-list-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(False)

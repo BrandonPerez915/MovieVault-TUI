@@ -15,11 +15,13 @@ from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
 from bson import ObjectId
+from rich.markup import escape as rich_escape
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Center, Horizontal, Vertical, VerticalScroll
-from textual.events import Resize
+from textual.events import Click, Resize
+from textual.message import Message
 from textual.screen import Screen
 from textual.widgets import Button, Input, Label, ListItem, ListView, Static
 from textual.worker import get_current_worker
@@ -28,7 +30,7 @@ from databases.mongodb import MongoConnection
 from services.user.AuthService import AuthService
 from services.movies.CatalogService import MovieSummary
 from services.movies.TMDBService import TMDBService
-from tui.features.admin.modals import AdminEditModal
+from tui.features.admin.modals import AdminEditModal, AdminUserListModal
 from tui.shared.modals import ConfirmModal
 from tui.features.admin.catalog.entity_screen import AdminEntityScreen, ClickableReviewCard
 from tui.shared.widgets.toast import show_error_toast, show_success_toast
@@ -42,6 +44,57 @@ _KIND_META = {
     "director": ("ADMIN DIRECTORS", "ALL DIRECTORS", "Filter directors by name...", "Director"),
     "user": ("ADMIN USERS", "ALL USERS", "Filter users by username...", "User"),
 }
+
+
+class RemovableListRow(Horizontal):
+    """Compact list row with a clickable label and a red '✕' delete button."""
+
+    class RemoveRequested(Message):
+        def __init__(self, action_kind: str, item_id: str, label: str) -> None:
+            super().__init__()
+            self.action_kind = action_kind
+            self.item_id = item_id
+            self.label = label
+
+    class OpenRequested(Message):
+        def __init__(self, action_kind: str, item_id: str, label: str) -> None:
+            super().__init__()
+            self.action_kind = action_kind
+            self.item_id = item_id
+            self.label = label
+
+    def __init__(
+        self,
+        action_kind: str,
+        item_id: str,
+        plain_label: str,
+        markup_label: str,
+    ) -> None:
+        super().__init__(classes="ac-removable-row")
+        self._action_kind = action_kind
+        self._item_id = item_id
+        self._plain_label = plain_label
+        self._markup_label = markup_label
+
+    def compose(self) -> ComposeResult:
+        yield Static(self._markup_label, classes="ac-row-label")
+        rm = Static("[bold #f85149]✕[/]", classes="ac-row-remove")
+        rm.tooltip = f"Remove {self._plain_label}"
+        yield rm
+
+    @on(Click, ".ac-row-remove")
+    def _on_remove_clicked(self, event: Click) -> None:
+        event.stop()
+        self.post_message(
+            self.RemoveRequested(self._action_kind, self._item_id, self._plain_label)
+        )
+
+    @on(Click, ".ac-row-label")
+    def _on_label_clicked(self, event: Click) -> None:
+        event.stop()
+        self.post_message(
+            self.OpenRequested(self._action_kind, self._item_id, self._plain_label)
+        )
 
 
 class AdminCatalogScreen(Screen[bool]):
@@ -114,34 +167,21 @@ class AdminCatalogScreen(Screen[bool]):
                     )
 
                     if self._kind == "user":
-                        with Vertical(id="ae-lists-section"):
-                            yield Static("CREATED LISTS", id="ac-lists-heading", classes="panel-heading")
-                            with Horizontal(id="ae-lists-split"):
-                                yield ListView(id="ac-lists-listview")
-                                with Vertical(id="ae-list-movies-col"):
-                                    yield Static("", id="ac-selected-list-info")
-                                    with Horizontal(classes="carousel-row"):
-                                        yield Button("<", id="btn-ac-listm-prev", classes="carousel-nav-btn")
-                                        yield Horizontal(id="ac-listm-bar", classes="chips-bar")
-                                        yield Button(">", id="btn-ac-listm-next", classes="carousel-nav-btn")
+                        with Horizontal(classes="ac-user-lists-row"):
+                            with Vertical(classes="ac-user-list-card"):
+                                yield Static("CREATED LISTS", id="ac-lists-heading", classes="panel-heading")
+                                yield VerticalScroll(id="ac-lists-scroll", classes="ac-user-list-scroll")
+                            with Vertical(classes="ac-user-list-card ac-user-list-card-last"):
+                                yield Static("WATCHED MOVIES", id="ac-watched-heading", classes="panel-heading")
+                                yield VerticalScroll(id="ac-watched-scroll", classes="ac-user-list-scroll")
 
-                        yield Static("WATCHED MOVIES", id="ac-watched-heading", classes="panel-heading")
-                        with Horizontal(classes="carousel-row"):
-                            yield Button("<", id="btn-ac-watched-prev", classes="carousel-nav-btn")
-                            yield Horizontal(id="ac-watched-bar", classes="chips-bar")
-                            yield Button(">", id="btn-ac-watched-next", classes="carousel-nav-btn")
-
-                        yield Static("LIKED MOVIES", id="ac-liked-heading", classes="panel-heading")
-                        with Horizontal(classes="carousel-row"):
-                            yield Button("<", id="btn-ac-liked-prev", classes="carousel-nav-btn")
-                            yield Horizontal(id="ac-liked-bar", classes="chips-bar")
-                            yield Button(">", id="btn-ac-liked-next", classes="carousel-nav-btn")
-
-                        yield Static("REVIEWS WRITTEN", id="ac-reviews-heading", classes="panel-heading")
-                        with Horizontal(classes="carousel-row"):
-                            yield Button("<", id="btn-ac-rev-prev", classes="carousel-nav-btn review-carousel-nav-btn")
-                            yield Horizontal(id="ac-rev-bar", classes="chips-bar")
-                            yield Button(">", id="btn-ac-rev-next", classes="carousel-nav-btn review-carousel-nav-btn")
+                        with Horizontal(classes="ac-user-lists-row"):
+                            with Vertical(classes="ac-user-list-card"):
+                                yield Static("LIKED MOVIES", id="ac-liked-heading", classes="panel-heading")
+                                yield VerticalScroll(id="ac-liked-scroll", classes="ac-user-list-scroll")
+                            with Vertical(classes="ac-user-list-card ac-user-list-card-last"):
+                                yield Static("REVIEWS WRITTEN", id="ac-reviews-heading", classes="panel-heading")
+                                yield VerticalScroll(id="ac-reviews-scroll", classes="ac-user-list-scroll")
 
     def on_mount(self) -> None:
         self._load_items_worker()
@@ -415,196 +455,239 @@ class AdminCatalogScreen(Screen[bool]):
         self._watched_movies = watched_movies
         self._liked_movies = liked_movies
         self._reviews = reviews
-        self._list_offset = 0
-        self._watched_offset = 0
-        self._liked_offset = 0
-        self._rev_offset = 0
 
         self.query_one("#ac-lists-heading", Static).update(f"CREATED LISTS ({len(user_lists)})")
         self.query_one("#ac-watched-heading", Static).update(f"WATCHED MOVIES ({len(watched_movies)})")
         self.query_one("#ac-liked-heading", Static).update(f"LIKED MOVIES ({len(liked_movies)})")
         self.query_one("#ac-reviews-heading", Static).update(f"REVIEWS WRITTEN ({len(reviews)})")
 
-        lv = self.query_one("#ac-lists-listview", ListView)
-        lv.clear()
-        for lst in user_lists:
-            lv.append(ListItem(Label(f"[bold]{lst['name']}[/] [dim]({len(lst['movies'])})[/]")))
-        if user_lists:
-            lv.index = 0
-            self._select_user_list(0)
-        else:
-            self._selected_list_movies = []
-            self.query_one("#ac-selected-list-info", Static).update("[dim]User has no lists.[/]")
-            self._render_user_carousels()
+        self._render_user_action_lists()
 
-    def _select_user_list(self, idx: int) -> None:
-        if 0 <= idx < len(self._user_lists):
-            lst = self._user_lists[idx]
-            desc = lst["description"] or "[dim]No description[/]"
-            self.query_one("#ac-selected-list-info", Static).update(
-                f"[bold #d2a8ff]{lst['name']}[/] — {desc}"
-            )
-            self._selected_list_movies = lst["movies"]
-            self._list_offset = 0
-            self._render_user_carousels()
-
-    @on(ListView.Highlighted, "#ac-lists-listview")
-    def _on_user_list_hl(self, _event: ListView.Highlighted) -> None:
-        lv = self.query_one("#ac-lists-listview", ListView)
-        if lv.index is not None:
-            self._select_user_list(lv.index)
-
-    @on(ListView.Selected, "#ac-lists-listview")
-    def _on_user_list_sel(self, _event: ListView.Selected) -> None:
-        lv = self.query_one("#ac-lists-listview", ListView)
-        if lv.index is not None:
-            self._select_user_list(lv.index)
-
-    def _cards_per_row(self, card_w: int = 23) -> int:
-        try:
-            w = self.size.width or self.app.size.width
-        except Exception:
-            w = 0
-        if not w:
-            return 2
-        return max(1, max(card_w, w - 62) // card_w)
-
-    def _render_movie_bar(
-        self,
-        items: List[MovieSummary],
-        offset: int,
-        bar_id: str,
-        prev_id: str,
-        next_id: str,
-        empty_msg: str,
-    ) -> None:
-        per_row = self._cards_per_row(23)
-        bar = self.query_one(bar_id, Horizontal)
-        prev_b = self.query_one(prev_id, Button)
-        next_b = self.query_one(next_id, Button)
-        if not items:
-            bar.remove_children()
-            bar.mount(Static(f"[dim]{empty_msg}[/]", classes="empty-inline-msg"))
-            prev_b.display = False
-            next_b.display = False
-            return
-        needs = len(items) > per_row
-        prev_b.display = needs
-        next_b.display = needs
-        prev_b.disabled = offset <= 0
-        next_b.disabled = offset + per_row >= len(items)
-        cards = [MovieCard(m) for m in items[offset : offset + per_row]]
-        populate_carousel_bar(bar, cards, per_row)
-
-    def _render_user_carousels(self) -> None:
+    def _render_user_action_lists(self) -> None:
         if self._kind != "user":
             return
-        self._render_movie_bar(
-            self._selected_list_movies, self._list_offset,
-            "#ac-listm-bar", "#btn-ac-listm-prev", "#btn-ac-listm-next",
-            "This list has no movies.",
-        )
-        self._render_movie_bar(
-            self._watched_movies, self._watched_offset,
-            "#ac-watched-bar", "#btn-ac-watched-prev", "#btn-ac-watched-next",
-            "No watched movies.",
-        )
-        self._render_movie_bar(
-            self._liked_movies, self._liked_offset,
-            "#ac-liked-bar", "#btn-ac-liked-prev", "#btn-ac-liked-next",
-            "No liked movies.",
-        )
-        rev_per_row = self._cards_per_row(44)
-        bar = self.query_one("#ac-rev-bar", Horizontal)
-        prev_b = self.query_one("#btn-ac-rev-prev", Button)
-        next_b = self.query_one("#btn-ac-rev-next", Button)
-        if not self._reviews:
-            bar.remove_children()
-            bar.mount(Static("[dim]No reviews written.[/]", classes="empty-inline-msg"))
-            prev_b.display = False
-            next_b.display = False
-            return
-        needs = len(self._reviews) > rev_per_row
-        prev_b.display = needs
-        next_b.display = needs
-        prev_b.disabled = self._rev_offset <= 0
-        next_b.disabled = self._rev_offset + rev_per_row >= len(self._reviews)
-        cards = []
-        for rev in self._reviews[self._rev_offset : self._rev_offset + rev_per_row]:
-            mtitle = str((rev.get("movie") or {}).get("title") or "Movie")
-            rating = float(rev.get("rating") or 0.0)
-            likes = int(rev.get("likes") or 0)
-            content = str(rev.get("content") or "").strip() or "[dim](No text)[/]"
-            if len(content) > 140:
-                content = f"{content[:137]}..."
-            cards.append(
-                ClickableReviewCard(
-                    str(rev.get("_id") or ""),
-                    Horizontal(
-                        Static(f"[bold #79c0ff]{mtitle}[/]", classes="review-movie-title-link"),
-                        Static(
-                            f"  [bold #f0883e]★ {rating:.1f}[/]  [bold #3fb950]♥ {likes}[/]",
-                            classes="review-card-meta",
-                        ),
-                        classes="review-card-header",
-                    ),
-                    Static(content, classes="review-item-body"),
-                    classes="review-item-card admin-clickable-card",
+
+        # 1. CREATED LISTS
+        lists_box = self.query_one("#ac-lists-scroll", VerticalScroll)
+        lists_box.remove_children()
+        if not self._user_lists:
+            lists_box.mount(Static("[dim]User has no lists.[/]", classes="ac-list-empty"))
+        else:
+            for lst in self._user_lists:
+                lname = str(lst.get("name") or "Untitled")
+                cnt = len(lst.get("movies") or [])
+                lists_box.mount(
+                    RemovableListRow(
+                        action_kind="list",
+                        item_id=lname,
+                        plain_label=lname,
+                        markup_label=f"[bold]{rich_escape(lname)}[/] [dim]({cnt} movies)[/]",
+                    )
                 )
+
+        # 2. WATCHED MOVIES
+        watched_box = self.query_one("#ac-watched-scroll", VerticalScroll)
+        watched_box.remove_children()
+        if not self._watched_movies:
+            watched_box.mount(Static("[dim]No watched movies.[/]", classes="ac-list-empty"))
+        else:
+            for m in self._watched_movies:
+                yr = str(m.release_year) if m.release_year else "—"
+                watched_box.mount(
+                    RemovableListRow(
+                        action_kind="watched",
+                        item_id=m.movie_id or m.title,
+                        plain_label=m.title,
+                        markup_label=f"[bold]{rich_escape(m.title)}[/] [dim]({yr})[/]",
+                    )
+                )
+
+        # 3. LIKED MOVIES
+        liked_box = self.query_one("#ac-liked-scroll", VerticalScroll)
+        liked_box.remove_children()
+        if not self._liked_movies:
+            liked_box.mount(Static("[dim]No liked movies.[/]", classes="ac-list-empty"))
+        else:
+            for m in self._liked_movies:
+                yr = str(m.release_year) if m.release_year else "—"
+                liked_box.mount(
+                    RemovableListRow(
+                        action_kind="liked",
+                        item_id=m.movie_id or m.title,
+                        plain_label=m.title,
+                        markup_label=f"[bold]{rich_escape(m.title)}[/] [dim]({yr})[/]",
+                    )
+                )
+
+        # 4. REVIEWS WRITTEN
+        reviews_box = self.query_one("#ac-reviews-scroll", VerticalScroll)
+        reviews_box.remove_children()
+        if not self._reviews:
+            reviews_box.mount(Static("[dim]No reviews written.[/]", classes="ac-list-empty"))
+        else:
+            for rev in self._reviews:
+                rid = str(rev.get("_id") or "")
+                mtitle = str((rev.get("movie") or {}).get("title") or "Movie")
+                rating = float(rev.get("rating") or 0.0)
+                reviews_box.mount(
+                    RemovableListRow(
+                        action_kind="review",
+                        item_id=rid,
+                        plain_label=mtitle,
+                        markup_label=(
+                            f"[bold #79c0ff]{rich_escape(mtitle)}[/] "
+                            f"[bold #f0883e]★ {rating:.1f}[/]"
+                        ),
+                    )
+                )
+
+    @on(RemovableListRow.OpenRequested)
+    def _on_action_row_open(self, event: RemovableListRow.OpenRequested) -> None:
+        if event.action_kind == "list" and self._current_doc is not None:
+            target_lst = next(
+                (l for l in self._user_lists if str(l.get("name") or "") == event.item_id),
+                None,
             )
-        populate_carousel_bar(bar, cards, rev_per_row, empty_slot_class="carousel-review-empty-slot")
+            if target_lst is None:
+                return
+            movies_payload = [
+                {
+                    "id": ObjectId(m.movie_id) if ObjectId.is_valid(m.movie_id) else None,
+                    "title": m.title,
+                    "release_year": m.release_year,
+                }
+                for m in (target_lst.get("movies") or [])
+            ]
+            uname = str(self._current_doc.get("username") or "user")
+            uid = self._current_doc["_id"]
 
-    @on(Button.Pressed, "#btn-ac-listm-prev")
-    def _on_listm_prev(self) -> None:
-        if self._list_offset > 0:
-            self._list_offset -= 1
-            self._render_user_carousels()
+            def _after_list(saved: bool) -> None:
+                if saved:
+                    self._changed = True
+                    self._load_detail_worker(str(uid))
 
-    @on(Button.Pressed, "#btn-ac-listm-next")
-    def _on_listm_next(self) -> None:
-        if self._list_offset + self._cards_per_row(23) < len(self._selected_list_movies):
-            self._list_offset += 1
-            self._render_user_carousels()
+            self.app.push_screen(
+                AdminUserListModal(
+                    user_id=uid,
+                    username=uname,
+                    list_name=str(target_lst.get("name") or ""),
+                    description=str(target_lst.get("description") or ""),
+                    movies=movies_payload,
+                ),
+                _after_list,
+            )
+            return
 
-    @on(Button.Pressed, "#btn-ac-watched-prev")
-    def _on_watched_prev(self) -> None:
-        if self._watched_offset > 0:
-            self._watched_offset -= 1
-            self._render_user_carousels()
+        if event.action_kind in ("watched", "liked"):
+            def _after(status: Optional[str]) -> None:
+                if status in ("updated", "deleted") and self._current_doc is not None:
+                    self._changed = True
+                    self._load_detail_worker(str(self._current_doc["_id"]))
 
-    @on(Button.Pressed, "#btn-ac-watched-next")
-    def _on_watched_next(self) -> None:
-        if self._watched_offset + self._cards_per_row(23) < len(self._watched_movies):
-            self._watched_offset += 1
-            self._render_user_carousels()
+            self.app.push_screen(AdminEntityScreen("movie", event.item_id, event.label), _after)
+        elif event.action_kind == "review":
+            def _after_rev(status: Optional[str]) -> None:
+                if status in ("updated", "deleted") and self._current_doc is not None:
+                    self._changed = True
+                    self._load_detail_worker(str(self._current_doc["_id"]))
 
-    @on(Button.Pressed, "#btn-ac-liked-prev")
-    def _on_liked_prev(self) -> None:
-        if self._liked_offset > 0:
-            self._liked_offset -= 1
-            self._render_user_carousels()
+            self.app.push_screen(AdminEntityScreen("review", event.item_id, "Review"), _after_rev)
 
-    @on(Button.Pressed, "#btn-ac-liked-next")
-    def _on_liked_next(self) -> None:
-        if self._liked_offset + self._cards_per_row(23) < len(self._liked_movies):
-            self._liked_offset += 1
-            self._render_user_carousels()
+    @on(RemovableListRow.RemoveRequested)
+    def _on_action_row_remove(self, event: RemovableListRow.RemoveRequested) -> None:
+        if self._current_doc is None:
+            return
+        uname = str(self._current_doc.get("username") or "user")
+        uid = self._current_doc["_id"]
 
-    @on(Button.Pressed, "#btn-ac-rev-prev")
-    def _on_rev_prev(self) -> None:
-        if self._rev_offset > 0:
-            self._rev_offset -= 1
-            self._render_user_carousels()
+        prompts = {
+            "list": (
+                "Delete List",
+                f"Permanently delete list '{event.label}' from @{uname}?",
+            ),
+            "watched": (
+                "Remove Watched Movie",
+                f"Remove '{event.label}' from @{uname}'s watched movies?",
+            ),
+            "liked": (
+                "Remove Like",
+                f"Remove @{uname}'s like from '{event.label}'?",
+            ),
+            "review": (
+                "Delete Review",
+                f"Permanently delete @{uname}'s review of '{event.label}'?",
+            ),
+        }
+        modal_title, modal_msg = prompts.get(
+            event.action_kind,
+            ("Confirm Removal", f"Remove '{event.label}' from @{uname}?"),
+        )
 
-    @on(Button.Pressed, "#btn-ac-rev-next")
-    def _on_rev_next(self) -> None:
-        if self._rev_offset + self._cards_per_row(44) < len(self._reviews):
-            self._rev_offset += 1
-            self._render_user_carousels()
+        def _after_confirm(confirmed: bool) -> None:
+            if not confirmed:
+                return
+            db = self._get_db()
+            if db is None:
+                show_error_toast(self.app, "MongoDB is not connected.")
+                return
+            try:
+                if event.action_kind == "list":
+                    db["users"].update_one(
+                        {"_id": uid},
+                        {"$pull": {"lists": {"name": event.item_id}}},
+                    )
+                    show_success_toast(self.app, f"List '{event.label}' deleted.")
+                elif event.action_kind == "watched":
+                    pull_cond: Dict[str, Any] = {"title": event.label}
+                    if ObjectId.is_valid(event.item_id):
+                        db["users"].update_one(
+                            {"_id": uid},
+                            {
+                                "$pull": {
+                                    "watched_movies": {
+                                        "$or": [
+                                            {"id": ObjectId(event.item_id)},
+                                            {"title": event.label},
+                                        ]
+                                    }
+                                }
+                            },
+                        )
+                    else:
+                        db["users"].update_one(
+                            {"_id": uid},
+                            {"$pull": {"watched_movies": pull_cond}},
+                        )
+                    show_success_toast(self.app, f"Removed '{event.label}' from watched movies.")
+                elif event.action_kind == "liked":
+                    m_flt = (
+                        {"_id": ObjectId(event.item_id)}
+                        if ObjectId.is_valid(event.item_id)
+                        else {"title": event.label}
+                    )
+                    db["movies"].update_one(m_flt, {"$pull": {"liked_by": uname}})
+                    show_success_toast(self.app, f"Removed like on '{event.label}'.")
+                elif event.action_kind == "review":
+                    if ObjectId.is_valid(event.item_id):
+                        db["reviews"].delete_one({"_id": ObjectId(event.item_id)})
+                        show_success_toast(self.app, f"Review of '{event.label}' deleted.")
+                self._changed = True
+                self._load_detail_worker(str(uid))
+            except Exception as exc:
+                show_error_toast(self.app, f"Delete failed: {exc}")
+
+        self.app.push_screen(
+            ConfirmModal(
+                modal_title,
+                modal_msg,
+                confirm_label="Delete",
+                confirm_variant="error",
+            ),
+            _after_confirm,
+        )
 
     def on_resize(self, _event: Resize) -> None:
-        if self._kind == "user" and self._current_doc is not None:
-            self._render_user_carousels()
+        pass
 
     @on(MovieCard.Selected)
     def _on_movie_selected(self, event: MovieCard.Selected) -> None:
