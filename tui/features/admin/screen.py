@@ -66,7 +66,13 @@ class AdminScreen(
         self._inspector_active_input: Optional[Input] = None
         self._inspector_debounce_timer: Optional[Timer] = None
         self._inspector_suppress_debounce: bool = False
-        self._console_view_mode: str = "table"
+        self._console_view_mode: str = "json"
+        self._console_explain_enabled: bool = False
+        self._console_last_rows: Optional[List[Any]] = None
+        self._console_last_explain: Optional[Dict[str, Any]] = None
+        self._console_last_engine: str = "MongoDB"
+        self._console_last_ms: float = 0.0
+        self._console_expanded_row_idx: Optional[int] = None
 
     def compose(self) -> ComposeResult:
         session = AuthService().current_session
@@ -97,15 +103,24 @@ class AdminScreen(
         sub_table.cursor_type = "row"
         sub_table.zebra_stripes = True
 
+        console_tree = self.query_one("#console-results-tree", Tree)
+        console_tree.guide_depth = 3
+
         console_table = self.query_one("#console-results-table", DataTable)
         console_table.cursor_type = "row"
         console_table.zebra_stripes = True
 
-        self._set_console_view_mode("table")
+        console_sub_table = self.query_one("#console-table-subtable", DataTable)
+        console_sub_table.cursor_type = "row"
+        console_sub_table.zebra_stripes = True
+
+        self._set_console_view_mode("json")
         self._refresh_header()
         self._refresh_panel_overview()
         self._load_engine("MongoDB", run_initial=False)
         self._sync_inspector_layout()
+        self._sync_console_layout()
+        self._sync_seed_layout()
 
     def on_screen_resume(self) -> None:
         self._refresh_header()
@@ -113,6 +128,8 @@ class AdminScreen(
 
     def on_resize(self, _event: Resize) -> None:
         self._sync_inspector_layout()
+        self._sync_console_layout()
+        self._sync_seed_layout()
 
     def _refresh_header(self) -> None:
         session = AuthService().current_session
