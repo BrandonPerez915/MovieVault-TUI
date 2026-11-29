@@ -5,6 +5,7 @@ Interactive modals package for MovieVault (`tui/modals/`).
 from tui.modals.admin_crud import AdminEditModal, AdminEntityDetailModal
 from tui.modals.auth import UserMenuModal, UserSwitchModal
 from tui.modals.common import ConfirmModal
+from tui.modals.feed import FeedFiltersModal, HomeFiltersModal
 from tui.modals.lists import AddMovieToListModal, CreateListModal, ManageListModal
 from tui.modals.profile import (
     EditProfileModal,
@@ -24,7 +25,9 @@ __all__ = [
     "ConfirmModal",
     "CreateListModal",
     "EditProfileModal",
+    "FeedFiltersModal",
     "FollowListModal",
+    "HomeFiltersModal",
     "ManageListModal",
     "ReviewMovieModal",
     "SearchReviewsModal",
