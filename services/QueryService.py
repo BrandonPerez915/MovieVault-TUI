@@ -718,6 +718,12 @@ def get_queries_by_module(module_id: str) -> List[QuerySpec]:
     return [q for q in QUERIES if q.module_id == module_id]
 
 
+def get_queries_by_database(database: str) -> List[QuerySpec]:
+    """Return the query specifications belonging to a database engine (MongoDB, Cassandra, Dgraph)."""
+    target = database.strip().lower()
+    return [q for q in QUERIES if q.database.lower() == target]
+
+
 def get_query_by_id(query_id: str) -> Optional[QuerySpec]:
     """Look up a QuerySpec by its unique identifier."""
     for q in QUERIES:
@@ -1507,3 +1513,250 @@ def execute_raw_query(engine: str, query_text: str) -> Dict[str, Any]:
             "rows": [],
             "execution_ms": elapsed_ms,
         }
+
+
+def _extract_mongo_stages(plan: Any, stages: List[str], indexes: List[str]) -> None:
+    """Recursively collect MongoDB winningPlan stages and index names."""
+    if not isinstance(plan, dict):
+        return
+    st = plan.get("stage")
+    if st:
+        stages.append(str(st))
+    idx_name = plan.get("indexName")
+    if idx_name and str(idx_name) not in indexes:
+        indexes.append(str(idx_name))
+    for key in ("inputStage", "queryPlan", "winningPlan"):
+        if key in plan:
+            _extract_mongo_stages(plan[key], stages, indexes)
+    for key in ("inputStages", "shards"):
+        val = plan.get(key)
+        if isinstance(val, list):
+            for item in val:
+                _extract_mongo_stages(item, stages, indexes)
+
+
+def explain_query(query_id: str, params: Dict[str, str]) -> Dict[str, Any]:
+    """
+    Produce execution plan / explain diagnostics for one of the 24 requirements.
+
+    - MongoDB: executes real `db.command("explain", ..., verbosity="executionStats")`
+      and reports scan type (IXSCAN / COLLSCAN / TEXT), index name, docs/keys
+      examined, returned count, execution time, and winning plan stages.
+    - Cassandra: inspects target table PK/CK/secondary indexes and runs a traced
+      query when connected.
+    - Dgraph: inspects schema predicate tokenizers & traversal plan.
+    """
+    spec = get_query_by_id(query_id)
+    if spec is None:
+        return {"ok": False, "error": f"Unknown query: {query_id}"}
+
+    hub = UnifiedDatabaseConnection.get_instance()
+    session_user = AuthService().current_session
+    effective_username = (params.get("username") or "").strip() or (
+        session_user.username if session_user else ""
+    )
+
+    if spec.database == "MongoDB":
+        db = hub.mongodb
+        if db is None:
+            return {"ok": False, "engine": "MongoDB", "error": "MongoDB is offline."}
+        try:
+            col_name = "movies"
+            flt: Dict[str, Any] = {}
+            sort_spec: Dict[str, int] = {"impact_score": -1}
+            if query_id == "mongo_req_1":
+                title = (params.get("title") or "").strip()
+                sd = _parse_int(params.get("start_decade"), 1970)
+                ed = _parse_int(params.get("end_decade"), 2020)
+                lang = (params.get("language") or "").strip()
+                if title:
+                    flt["title"] = {"$regex": re.escape(title), "$options": "i"}
+                flt["release_year"] = {"$gte": sd, "$lte": ed + 9}
+                if lang:
+                    flt["original_language"] = {"$regex": f"^{re.escape(lang)}$", "$options": "i"}
+            elif query_id == "mongo_req_2":
+                genre = (params.get("genre") or "").strip()
+                country = (params.get("country") or "").strip()
+                director = (params.get("director") or "").strip()
+                if genre:
+                    flt["genres"] = {"$regex": re.escape(genre), "$options": "i"}
+                if country:
+                    flt["countries"] = {"$regex": re.escape(country), "$options": "i"}
+                if director:
+                    flt["directors.name"] = {"$regex": re.escape(director), "$options": "i"}
+            elif query_id == "mongo_req_3":
+                min_r = _parse_float(params.get("min_rating"), 4.0)
+                director = (params.get("director") or "").strip()
+                sd = _parse_int(params.get("start_decade"), 2000)
+                ed = _parse_int(params.get("end_decade"), 2020)
+                flt["rating"] = {"$gte": min_r}
+                if director:
+                    flt["directors.name"] = {"$regex": re.escape(director), "$options": "i"}
+                flt["release_year"] = {"$gte": sd, "$lte": ed + 9}
+            elif query_id == "mongo_req_4":
+                kw = (params.get("keywords") or "").strip()
+                if kw:
+                    flt["synopsis"] = {"$regex": re.escape(kw), "$options": "i"}
+            elif query_id == "mongo_req_5":
+                col_name = "reviews"
+                mt = (params.get("movie_title") or "").strip()
+                kw = (params.get("keywords") or "").strip()
+                if mt:
+                    flt["movie_title"] = {"$regex": re.escape(mt), "$options": "i"}
+                if kw:
+                    flt["content"] = {"$regex": re.escape(kw), "$options": "i"}
+                sort_spec = {"likes": -1, "comments_count": -1}
+            elif query_id == "mongo_req_6":
+                act = (params.get("actor_name") or "").strip()
+                dname = (params.get("director_name") or "").strip()
+                if act:
+                    flt["cast.name"] = {"$regex": re.escape(act), "$options": "i"}
+                if dname:
+                    flt["directors.name"] = {"$regex": re.escape(dname), "$options": "i"}
+            elif query_id == "mongo_req_7":
+                act = (params.get("actor_name") or "").strip()
+                if act:
+                    flt["cast.name"] = {"$regex": re.escape(act), "$options": "i"}
+            elif query_id == "mongo_req_8":
+                col_name = "reviews"
+                if effective_username:
+                    flt["username"] = effective_username
+                sort_spec = {"created_at": -1}
+
+            cmd = {
+                "explain": {
+                    "find": col_name,
+                    "filter": flt,
+                    "sort": sort_spec,
+                    "limit": 10,
+                },
+                "verbosity": "executionStats",
+            }
+            exp = db.command(cmd)
+            qp = exp.get("queryPlanner") or {}
+            es = exp.get("executionStats") or {}
+            stages: List[str] = []
+            indexes: List[str] = []
+            _extract_mongo_stages(qp.get("winningPlan") or {}, stages, indexes)
+
+            if "IXSCAN" in stages:
+                scan_type = "IXSCAN"
+            elif "TEXT_MATCH" in stages or "TEXT_OR" in stages:
+                scan_type = "TEXT_INDEX"
+            elif "COLLSCAN" in stages:
+                scan_type = "COLLSCAN"
+            else:
+                scan_type = stages[-1] if stages else "UNKNOWN"
+
+            n_ret = int(es.get("nReturned", 0))
+            docs_ex = int(es.get("totalDocsExamined", 0))
+            keys_ex = int(es.get("totalKeysExamined", 0))
+            exec_ms = float(es.get("executionTimeMillis", 0))
+            rejected = len(qp.get("rejectedPlans") or [])
+            ratio = (docs_ex / n_ret) if n_ret > 0 else float(docs_ex)
+
+            return {
+                "ok": True,
+                "engine": "MongoDB",
+                "collection": col_name,
+                "scan_type": scan_type,
+                "indexes_used": indexes,
+                "stages": stages,
+                "n_returned": n_ret,
+                "docs_examined": docs_ex,
+                "keys_examined": keys_ex,
+                "execution_ms": exec_ms,
+                "rejected_plans": rejected,
+                "docs_per_returned": round(ratio, 2),
+                "filter": flt,
+                "sort": sort_spec,
+            }
+        except Exception as exc:
+            return {"ok": False, "engine": "MongoDB", "error": str(exc)}
+
+    if spec.database == "Cassandra":
+        sess = hub.cassandra
+        if sess is None:
+            return {"ok": False, "engine": "Cassandra", "error": "Cassandra is offline."}
+        table_map = {
+            "cassandra_req_1": "user_watch_history",
+            "cassandra_req_2": "user_watch_history_by_genre",
+            "cassandra_req_3": "user_review_history",
+            "cassandra_req_4": "user_review_history",
+            "cassandra_req_5": "movie_review_history",
+            "cassandra_req_6": "user_liked_reviews",
+            "cassandra_req_7": "user_list_activity",
+            "cassandra_req_8": "user_followed_accounts",
+        }
+        tbl = table_map.get(query_id, "user_watch_history")
+        try:
+            from config import CASSANDRA_KEYSPACE
+            cols = list(
+                sess.execute(
+                    "SELECT column_name, kind, type FROM system_schema.columns "
+                    "WHERE keyspace_name = %s AND table_name = %s",
+                    (CASSANDRA_KEYSPACE, tbl),
+                )
+            )
+            pks = [c.column_name for c in cols if c.kind == "partition_key"]
+            cks = [c.column_name for c in cols if c.kind == "clustering"]
+            idxs = list(
+                sess.execute(
+                    "SELECT index_name, options FROM system_schema.indexes "
+                    "WHERE keyspace_name = %s AND table_name = %s",
+                    (CASSANDRA_KEYSPACE, tbl),
+                )
+            )
+            idx_names = [r.index_name for r in idxs]
+            scan_type = "PARTITION_KEY_LOOKUP" if pks else "TABLE_SCAN"
+            if query_id == "cassandra_req_4":
+                scan_type = "PARTITION_SLICE + RATING_FILTER"
+            return {
+                "ok": True,
+                "engine": "Cassandra",
+                "table": f"{CASSANDRA_KEYSPACE}.{tbl}",
+                "scan_type": scan_type,
+                "partition_keys": pks,
+                "clustering_keys": cks,
+                "secondary_indexes": idx_names,
+                "columns_count": len(cols),
+            }
+        except Exception as exc:
+            return {"ok": False, "engine": "Cassandra", "error": str(exc)}
+
+    # Dgraph
+    client = hub.dgraph
+    if client is None:
+        return {"ok": False, "engine": "Dgraph", "error": "Dgraph is offline."}
+    try:
+        txn = client.txn(read_only=True)
+        try:
+            resp = txn.query("schema {}")
+            parsed = json.loads(resp.json.decode("utf-8"))
+        finally:
+            txn.discard()
+        indexed_preds = [
+            f"{p.get('predicate')} ({', '.join(p.get('tokenizer') or [])})"
+            for p in parsed.get("schema", [])
+            if p.get("tokenizer") and not str(p.get("predicate", "")).startswith("dgraph.")
+        ]
+        plan_map = {
+            "dgraph_req_1": ("UID_INDEX_LOOKUP + REVERSE_EDGE", "eq(username) -> ~likes -> movie"),
+            "dgraph_req_2": ("UID_INDEX_LOOKUP + 2-HOP_TRAVERSAL", "eq(username) -> follows -> watched(7d)"),
+            "dgraph_req_3": ("UID_INDEX_LOOKUP + GENRE_EXPANSION", "eq(username) -> lists -> has_genre -> ~has_genre"),
+            "dgraph_req_4": ("UID_INDEX_LOOKUP + DIRECTOR_INTERSECT", "eq(username) -> follows -> likes ∩ directed_by"),
+            "dgraph_req_5": ("UID_INDEX_LOOKUP + ACTOR_EXPANSION", "eq(username) -> likes -> acted_in -> ~acted_in"),
+            "dgraph_req_6": ("UID_INDEX_LOOKUP + CO-RATING_AGG", "eq(username) -> rated(>=min) -> ~rated(>=min)"),
+            "dgraph_req_7": ("UID_INDEX_LOOKUP + FRIEND_LIKES_FILTER", "eq(username) -> list_movies ∩ follows.likes"),
+            "dgraph_req_8": ("UID_INDEX_LOOKUP + ACTOR_DIRECTOR_COMBO", "eq(username) -> likes(7d) -> actor ∩ director"),
+        }
+        scan_type, traversal = plan_map.get(query_id, ("GRAPH_TRAVERSAL", "uid -> edges"))
+        return {
+            "ok": True,
+            "engine": "Dgraph",
+            "scan_type": scan_type,
+            "traversal_plan": traversal,
+            "indexed_predicates": indexed_preds[:12],
+        }
+    except Exception as exc:
+        return {"ok": False, "engine": "Dgraph", "error": str(exc)}

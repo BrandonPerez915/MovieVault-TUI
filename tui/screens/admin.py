@@ -12,18 +12,20 @@ Organized into 4 clean sections matching the main app header and navbar:
 """
 
 import json
+import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from bson import ObjectId
 from rich.syntax import Syntax
-from textual import on, work
+from textual import events, on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Center, Horizontal, Vertical, VerticalScroll
 from textual.events import Click, Resize
 from textual.message import Message
-from textual.screen import Screen
+from textual.screen import ModalScreen, Screen
+from textual.timer import Timer
 from textual.widgets import (
     Button,
     Checkbox,
@@ -36,6 +38,7 @@ from textual.widgets import (
     RichLog,
     Select,
     Static,
+    Switch,
     TabbedContent,
     TabPane,
     TextArea,
@@ -51,8 +54,9 @@ from services.QueryService import (
     QuerySpec,
     execute_query,
     execute_raw_query,
-    get_modules,
-    get_queries_by_module,
+    explain_query,
+    get_queries_by_database,
+    get_query_by_id,
 )
 from services.TMDBService import TMDBService
 from tui.modals import (
@@ -60,7 +64,11 @@ from tui.modals import (
     ConfirmModal,
     UserMenuModal,
 )
+from tui.modals.feed import _truncate_movie_title, _truncate_person_name
+from tui.screens.admin_catalog import AdminCatalogScreen
+from tui.screens.admin_connection import AdminConnectionScreen
 from tui.screens.admin_entity import AdminEntityScreen, ClickableReviewCard
+from tui.screens.admin_movies import AdminMoviesScreen
 from tui.screens.help import HelpScreen
 from tui.screens.settings import SettingsScreen
 from tui.toast import show_error_toast, show_info_toast, show_success_toast
@@ -118,6 +126,101 @@ def _format_user_menu_label(session: Optional[UserSession]) -> str:
     return "@admin ▾"
 
 
+_INSPECTOR_DEBOUNCE_FIELDS: Dict[str, str] = {
+    "title": "movie",
+    "movie_title": "movie",
+    "favorite_movie_title": "movie",
+    "selected_movie_title": "movie",
+    "director": "director",
+    "director_name": "director",
+    "actor": "actor",
+    "actor_name": "actor",
+    "username": "user",
+    "list_name": "list",
+}
+
+_INSPECTOR_LONG_FIELDS = {
+    "title",
+    "movie_title",
+    "favorite_movie_title",
+    "selected_movie_title",
+    "actor_name",
+    "actor",
+    "director_name",
+    "director",
+    "keywords",
+    "username",
+    "list_name",
+}
+
+
+def _clean_req_title(qspec: QuerySpec) -> str:
+    """Strip engine prefix ('Mongo Req N: ') from a QuerySpec title."""
+    if ":" in qspec.title:
+        return qspec.title.split(":", 1)[1].strip()
+    return qspec.title
+
+
+class RequirementPickerModal(ModalScreen[Optional[str]]):
+    """Modal displaying the 8 requirements for the currently selected engine."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=False),
+    ]
+
+    def __init__(
+        self,
+        engine: str,
+        queries: List[QuerySpec],
+        active_query_id: str = "",
+    ) -> None:
+        super().__init__()
+        self._engine = engine
+        self._queries = queries
+        self._active_query_id = active_query_id
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="req-picker-dialog", classes="modal-dialog"):
+            yield Static(
+                f"[bold]Select Requirement[/]  {format_engine_badge(self._engine)}",
+                classes="modal-title",
+            )
+            yield Static(
+                f"[dim]Choose one of the {len(self._queries)} official {self._engine} requirements:[/]",
+                classes="modal-subtitle",
+            )
+            items: List[ListItem] = []
+            for q in self._queries:
+                clean_title = _clean_req_title(q)
+                active_mark = " [bold #3fb950]●[/]" if q.id == self._active_query_id else ""
+                user_tag = " [bold #d2a8ff]👤[/]" if q.requires_active_user else ""
+                markup = (
+                    f"[bold #79c0ff]Requirement {q.req_number}:[/] [bold]{clean_title}[/]"
+                    f"{user_tag}{active_mark}\n"
+                    f"[dim]{q.description}[/]"
+                )
+                items.append(ListItem(Label(markup), name=q.id))
+            yield ListView(*items, id="req-picker-list")
+            with Horizontal(classes="modal-actions"):
+                yield Button("Cancel [Esc]", variant="default", id="btn-req-picker-cancel")
+
+    def on_mount(self) -> None:
+        lv = self.query_one("#req-picker-list", ListView)
+        for idx, q in enumerate(self._queries):
+            if q.id == self._active_query_id:
+                lv.index = idx
+                break
+        lv.focus()
+
+    @on(ListView.Selected, "#req-picker-list")
+    def _on_selected(self, event: ListView.Selected) -> None:
+        self.dismiss(event.item.name or None)
+
+    @on(Button.Pressed, "#btn-req-picker-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class ClickableStatCard(Vertical, can_focus=True):
     """Clickable stat card on the Admin Panel overview."""
 
@@ -148,7 +251,6 @@ class AdminScreen(Screen):
 
     BINDINGS = [
         Binding("f1", "open_help", "Help", show=True, priority=True),
-        Binding("f2", "toggle_inspector", "Inspector Toggle", show=True, priority=True),
         Binding("f3", "switch_to_user_view", "User View", show=True, priority=True),
         Binding("1", "goto_tab('tab-admin-panel')", "Panel", show=False),
         Binding("2", "goto_tab('tab-inspector')", "Inspector", show=False),
@@ -161,11 +263,13 @@ class AdminScreen(Screen):
 
     def __init__(self) -> None:
         super().__init__()
-        self._modules: List[Dict[str, str]] = get_modules()
-        self._active_module_idx: int = -1
+        self._active_engine: str = "MongoDB"
         self._current_queries: List[QuerySpec] = []
         self._active_query: Optional[QuerySpec] = None
-        self._inspector_visible: bool = False
+        self._explain_enabled: bool = False
+        self._inspector_active_input: Optional[Input] = None
+        self._inspector_debounce_timer: Optional[Timer] = None
+        self._inspector_suppress_debounce: bool = False
         self._console_view_mode: str = "table"
         self._admin_movies_cache: List[Dict[str, Any]] = []
         self._admin_movies_filtered: List[Dict[str, Any]] = []
@@ -211,17 +315,29 @@ class AdminScreen(Screen):
                         yield Button("↻ Refresh Status", id="btn-admin-refresh-health")
 
                     with Horizontal(id="admin-health-cards"):
-                        with Vertical(classes="admin-stat-card"):
-                            yield Static("MongoDB", classes="admin-stat-title")
+                        with ClickableStatCard(
+                            id="card-health-mongodb",
+                            classes="admin-stat-card admin-stat-card-clickable",
+                        ):
+                            yield Static("MongoDB  [dim]▸[/]", classes="admin-stat-title")
                             yield Static("Checking...", id="health-mongodb", classes="admin-stat-val")
-                        with Vertical(classes="admin-stat-card"):
-                            yield Static("Cassandra", classes="admin-stat-title")
+                        with ClickableStatCard(
+                            id="card-health-cassandra",
+                            classes="admin-stat-card admin-stat-card-clickable",
+                        ):
+                            yield Static("Cassandra  [dim]▸[/]", classes="admin-stat-title")
                             yield Static("Checking...", id="health-cassandra", classes="admin-stat-val")
-                        with Vertical(classes="admin-stat-card"):
-                            yield Static("Dgraph", classes="admin-stat-title")
+                        with ClickableStatCard(
+                            id="card-health-dgraph",
+                            classes="admin-stat-card admin-stat-card-clickable",
+                        ):
+                            yield Static("Dgraph  [dim]▸[/]", classes="admin-stat-title")
                             yield Static("Checking...", id="health-dgraph", classes="admin-stat-val")
-                        with Vertical(classes="admin-stat-card"):
-                            yield Static("TMDB API", classes="admin-stat-title")
+                        with ClickableStatCard(
+                            id="card-health-tmdb",
+                            classes="admin-stat-card admin-stat-card-clickable",
+                        ):
+                            yield Static("TMDB API  [dim]▸[/]", classes="admin-stat-title")
                             yield Static("Checking...", id="health-tmdb", classes="admin-stat-val")
 
                     yield Static(
@@ -235,14 +351,23 @@ class AdminScreen(Screen):
                         ):
                             yield Static("Movies  [dim]▸[/]", classes="admin-stat-title")
                             yield Static("—", id="stat-movies-count", classes="admin-stat-val")
-                        with Vertical(classes="admin-stat-card"):
-                            yield Static("Actors", classes="admin-stat-title")
+                        with ClickableStatCard(
+                            id="card-stat-actors",
+                            classes="admin-stat-card admin-stat-card-clickable",
+                        ):
+                            yield Static("Actors  [dim]▸[/]", classes="admin-stat-title")
                             yield Static("—", id="stat-actors-count", classes="admin-stat-val")
-                        with Vertical(classes="admin-stat-card"):
-                            yield Static("Directors", classes="admin-stat-title")
+                        with ClickableStatCard(
+                            id="card-stat-directors",
+                            classes="admin-stat-card admin-stat-card-clickable",
+                        ):
+                            yield Static("Directors  [dim]▸[/]", classes="admin-stat-title")
                             yield Static("—", id="stat-directors-count", classes="admin-stat-val")
-                        with Vertical(classes="admin-stat-card"):
-                            yield Static("Users", classes="admin-stat-title")
+                        with ClickableStatCard(
+                            id="card-stat-users",
+                            classes="admin-stat-card admin-stat-card-clickable",
+                        ):
+                            yield Static("Users  [dim]▸[/]", classes="admin-stat-title")
                             yield Static("—", id="stat-users-count", classes="admin-stat-val")
                         with Vertical(classes="admin-stat-card"):
                             yield Static("Reviews", classes="admin-stat-title")
@@ -274,116 +399,55 @@ class AdminScreen(Screen):
                             id="btn-quick-user-view",
                         )
 
-                with Vertical(id="admin-movies-browser"):
-                    with Horizontal(id="admin-movies-topbar"):
-                        yield Button("◀ Back to Panel", id="btn-admin-movies-back")
-                        yield Static(
-                            "[bold #79c0ff]Catalog Movies Inspector[/]",
-                            id="admin-movies-browser-title",
-                        )
-                        yield Input(
-                            placeholder="Filter movies by title...",
-                            id="inp-admin-movies-filter",
-                        )
-                    with Horizontal(id="admin-movies-split"):
-                        with Vertical(id="admin-movies-list-pane"):
-                            yield Static("ALL MOVIES", classes="panel-heading")
-                            yield ListView(id="admin-movies-listview")
-                        with VerticalScroll(id="admin-movies-preview-pane"):
-                            with Vertical(id="admin-movie-hero-row"):
-                                with Center(id="admin-movie-poster-wrap"):
-                                    yield PosterImage(
-                                        poster_url="",
-                                        title="Movie",
-                                        cells_width=20,
-                                        cells_height=13,
-                                        size="w342",
-                                        id="admin-movie-poster",
-                                    )
-                                yield Static("", id="admin-movie-title-line")
-                                yield Static("", id="admin-movie-ids-line")
-                                with Horizontal(id="admin-movie-actions-row"):
-                                    yield Button("Edit Movie", variant="primary", id="btn-admin-edit-movie")
-                                    yield Button("Delete Movie", variant="error", id="btn-admin-delete-movie")
-                            yield Static(
-                                "[dim]Select a movie from the list to inspect its metadata, likes, and reviews.[/]",
-                                id="admin-movie-preview-body",
-                            )
-                            yield Static("DIRECTORS", id="admin-dir-heading", classes="panel-heading")
-                            with Horizontal(classes="carousel-row"):
-                                yield Button("<", id="btn-admin-dir-prev", classes="carousel-nav-btn")
-                                yield Horizontal(id="admin-movie-dir-bar", classes="chips-bar")
-                                yield Button(">", id="btn-admin-dir-next", classes="carousel-nav-btn")
-                            yield Static("CAST", id="admin-cast-heading", classes="panel-heading")
-                            with Horizontal(classes="carousel-row"):
-                                yield Button("<", id="btn-admin-cast-prev", classes="carousel-nav-btn")
-                                yield Horizontal(id="admin-movie-cast-bar", classes="chips-bar")
-                                yield Button(">", id="btn-admin-cast-next", classes="carousel-nav-btn")
-                            yield Static("LIKED BY", id="admin-liked-heading", classes="panel-heading")
-                            with Horizontal(classes="carousel-row"):
-                                yield Button("<", id="btn-admin-liked-prev", classes="carousel-nav-btn")
-                                yield Horizontal(id="admin-movie-liked-bar", classes="chips-bar")
-                                yield Button(">", id="btn-admin-liked-next", classes="carousel-nav-btn")
-                            yield Static("WATCHED BY", id="admin-watched-heading", classes="panel-heading")
-                            with Horizontal(classes="carousel-row"):
-                                yield Button("<", id="btn-admin-watched-prev", classes="carousel-nav-btn")
-                                yield Horizontal(id="admin-movie-watched-bar", classes="chips-bar")
-                                yield Button(">", id="btn-admin-watched-next", classes="carousel-nav-btn")
-                            yield Static("REVIEWS", id="admin-reviews-heading", classes="panel-heading")
-                            with Horizontal(classes="carousel-row"):
-                                yield Button("<", id="btn-admin-rev-prev", classes="carousel-nav-btn review-carousel-nav-btn")
-                                yield Horizontal(id="admin-movie-reviews-bar", classes="chips-bar")
-                                yield Button(">", id="btn-admin-rev-next", classes="carousel-nav-btn review-carousel-nav-btn")
-
             # =================================================================
             # TAB 2: REQUIREMENTS INSPECTOR (24)
             # =================================================================
             with TabPane("Requirements Inspector", id="tab-inspector"):
-                with Horizontal(id="dashboard-body"):
-                    with Vertical(id="sidebar"):
-                        yield Static("MODULES", classes="panel-heading")
-                        mod_items: List[ListItem] = []
-                        for m in self._modules:
-                            label_markup = (
-                                f"[bold]{m['name']}[/]\n"
-                                f"[dim]{m['subtitle']}[/]"
-                            )
-                            mod_items.append(ListItem(Label(label_markup), name=m["id"]))
-                        yield ListView(*mod_items, id="admin-modules-list")
+                with Vertical(id="main-workspace"):
+                    with Horizontal(id="inspector-engine-bar"):
+                        yield Label("Engine:", id="inspector-engine-label")
+                        yield Select(
+                            [
+                                ("MongoDB — Catalog, Reviews & Analytics", "MongoDB"),
+                                ("Apache Cassandra — User Activity & History", "Cassandra"),
+                                ("Dgraph — Social Graph & Recommendations", "Dgraph"),
+                            ],
+                            value="MongoDB",
+                            allow_blank=False,
+                            id="inspector-engine-select",
+                        )
 
-                    with Vertical(id="main-workspace"):
-                        with Vertical(id="queries-box"):
-                            yield Static(
-                                "MODULE REQUIREMENTS (Enter or Ctrl+E to run)",
-                                id="admin-queries-heading",
-                                classes="panel-heading",
-                            )
-                            yield ListView(id="admin-queries-list")
-
-                        with Horizontal(id="params-box"):
-                            for slot_i in range(MAX_PARAM_SLOTS):
-                                yield Input(
-                                    id=f"admin-param-slot-{slot_i}",
-                                    classes="param-input",
+                    with Vertical(id="inspector-split-body"):
+                        with Vertical(id="params-box"):
+                            with Horizontal(id="inspector-req-header-row"):
+                                yield Static("", id="inspector-req-title")
+                                yield Static(
+                                    "[bold #58a6ff underline]Change requirement[/]",
+                                    id="inspector-change-req-link",
                                 )
-                            yield Static("", id="admin-param-context-label")
-                            yield Button("▶ Run [Ctrl+E]", variant="success", id="btn-admin-execute")
-                            yield Button("Inspector [F2]", variant="default", id="btn-toggle-inspector")
+                            yield Vertical(id="inspector-dynamic-fields")
+                            with Horizontal(id="inspector-params-actions"):
+                                yield Static("", id="admin-param-context-label")
+                                with Horizontal(id="inspector-explain-toggle-row"):
+                                    yield Switch(value=False, id="switch-explain-query")
+                                    yield Label("Explain Query", id="lbl-explain-query")
+                                yield Button("▶ Run [Ctrl+E]", variant="success", id="btn-admin-execute")
 
-                        with Vertical(id="results-box"):
-                            yield LoadingSpinner(
-                                "RESULTS",
-                                id="admin-results-heading",
-                                classes="panel-heading",
-                            )
-                            yield DataTable(id="admin-results-table")
+                        with Vertical(id="inspector-results-col"):
+                            with Vertical(id="results-box"):
+                                yield LoadingSpinner(
+                                    "RESULTS",
+                                    id="admin-results-heading",
+                                    classes="panel-heading",
+                                )
+                                yield DataTable(id="admin-results-table")
 
-                        with VerticalScroll(id="inspector-panel", classes="hidden"):
-                            yield Static(
-                                "TECHNICAL INSPECTOR (Press F2 to hide)",
-                                id="inspector-header",
-                            )
-                            yield Static("", id="inspector-code")
+                            with VerticalScroll(id="explain-panel", classes="hidden"):
+                                yield Static(
+                                    "EXPLAIN QUERY",
+                                    id="explain-header",
+                                )
+                                yield Static("", id="explain-body")
 
             # =================================================================
             # TAB 3: QUERY CONSOLE
@@ -453,7 +517,11 @@ class AdminScreen(Screen):
                     )
                     yield RichLog(highlight=True, markup=True, id="seed-log")
 
+        # Floating overlay suggestion list for Requirements Inspector debounced inputs
+        yield ListView(id="inspector-suggestions-list", classes="filter-suggestions-list")
+
     def on_mount(self) -> None:
+        self.query_one("#inspector-suggestions-list", ListView).display = False
         table = self.query_one("#admin-results-table", DataTable)
         table.cursor_type = "row"
         table.zebra_stripes = True
@@ -463,10 +531,10 @@ class AdminScreen(Screen):
         console_table.zebra_stripes = True
 
         self._set_console_view_mode("table")
-        self.query_one("#admin-movies-browser", Vertical).display = False
         self._refresh_header()
         self._refresh_panel_overview()
-        self._load_module(0, run_initial=False)
+        self._load_engine("MongoDB", run_initial=False)
+        self._sync_inspector_layout()
 
     def on_screen_resume(self) -> None:
         self._refresh_header()
@@ -559,15 +627,53 @@ class AdminScreen(Screen):
     def _on_quick_user_view(self) -> None:
         self.action_switch_to_user_view()
 
+    @on(ClickableStatCard.Pressed, "#card-health-mongodb")
+    def _on_health_mongodb_pressed(self) -> None:
+        self.app.push_screen(AdminConnectionScreen("mongodb"), lambda _: self._refresh_panel_overview())
+
+    @on(ClickableStatCard.Pressed, "#card-health-cassandra")
+    def _on_health_cassandra_pressed(self) -> None:
+        self.app.push_screen(AdminConnectionScreen("cassandra"), lambda _: self._refresh_panel_overview())
+
+    @on(ClickableStatCard.Pressed, "#card-health-dgraph")
+    def _on_health_dgraph_pressed(self) -> None:
+        self.app.push_screen(AdminConnectionScreen("dgraph"), lambda _: self._refresh_panel_overview())
+
+    @on(ClickableStatCard.Pressed, "#card-health-tmdb")
+    def _on_health_tmdb_pressed(self) -> None:
+        self.app.push_screen(AdminConnectionScreen("tmdb"), lambda _: self._refresh_panel_overview())
+
     @on(ClickableStatCard.Pressed, "#card-stat-movies")
     def _on_movies_card_pressed(self) -> None:
-        self.query_one("#admin-panel-scroll", VerticalScroll).display = False
-        self.query_one("#admin-movies-browser", Vertical).display = True
-        self.query_one("#inp-admin-movies-filter", Input).value = ""
-        self.query_one("#admin-movie-preview-body", Static).update(
-            "[dim]Loading movies from MongoDB...[/]"
-        )
-        self._load_admin_movies_worker()
+        def _after(changed: Optional[bool]) -> None:
+            if changed:
+                self._load_catalog_stats_worker()
+
+        self.app.push_screen(AdminMoviesScreen(), _after)
+
+    @on(ClickableStatCard.Pressed, "#card-stat-actors")
+    def _on_actors_card_pressed(self) -> None:
+        def _after(changed: Optional[bool]) -> None:
+            if changed:
+                self._load_catalog_stats_worker()
+
+        self.app.push_screen(AdminCatalogScreen("actor"), _after)
+
+    @on(ClickableStatCard.Pressed, "#card-stat-directors")
+    def _on_directors_card_pressed(self) -> None:
+        def _after(changed: Optional[bool]) -> None:
+            if changed:
+                self._load_catalog_stats_worker()
+
+        self.app.push_screen(AdminCatalogScreen("director"), _after)
+
+    @on(ClickableStatCard.Pressed, "#card-stat-users")
+    def _on_users_card_pressed(self) -> None:
+        def _after(changed: Optional[bool]) -> None:
+            if changed:
+                self._load_catalog_stats_worker()
+
+        self.app.push_screen(AdminCatalogScreen("user"), _after)
 
     @on(Button.Pressed, "#btn-admin-movies-back")
     def _on_admin_movies_back(self) -> None:
@@ -1182,8 +1288,18 @@ class AdminScreen(Screen):
             self._render_admin_preview_carousels()
 
     def on_resize(self, _event: Resize) -> None:
-        if self.query_one("#admin-movies-browser", Vertical).display:
-            self._render_admin_preview_carousels()
+        self._sync_inspector_layout()
+
+    def _sync_inspector_layout(self) -> None:
+        try:
+            split = self.query_one("#inspector-split-body", Vertical)
+        except Exception:
+            return
+        if self.size.width >= 120:
+            split.add_class("split-wide")
+        else:
+            split.remove_class("split-wide")
+        self._hide_inspector_suggestions()
 
     @on(Button.Pressed, "#btn-admin-edit-movie")
     def _on_admin_edit_movie(self) -> None:
@@ -1323,71 +1439,143 @@ class AdminScreen(Screen):
     # TAB 2: REQUIREMENTS INSPECTOR
     # =========================================================================
 
-    @on(ListView.Highlighted, "#admin-modules-list")
-    def on_module_highlighted(self, event: ListView.Highlighted) -> None:
-        mod_list = self.query_one("#admin-modules-list", ListView)
-        if mod_list.index is not None and mod_list.index != self._active_module_idx:
-            self._load_module(mod_list.index, run_initial=False)
+    def _hide_inspector_suggestions(self) -> None:
+        try:
+            lv = self.query_one("#inspector-suggestions-list", ListView)
+            lv.display = False
+        except Exception:
+            pass
 
-    @on(ListView.Selected, "#admin-modules-list")
-    def on_module_selected(self, event: ListView.Selected) -> None:
-        self.query_one("#admin-queries-list", ListView).focus()
+    @on(TabbedContent.TabActivated, "#admin-tabs")
+    def _on_admin_tab_changed(self, event: TabbedContent.TabActivated) -> None:
+        self._hide_inspector_suggestions()
 
-    def _load_module(self, idx: int, run_initial: bool = False) -> None:
-        self._active_module_idx = idx
-        module = self._modules[idx]
-        self._current_queries = get_queries_by_module(module["id"])
+    @on(events.DescendantFocus)
+    def _on_inspector_descendant_focus(self, event: events.DescendantFocus) -> None:
+        try:
+            lv = self.query_one("#inspector-suggestions-list", ListView)
+        except Exception:
+            return
+        if not lv.display:
+            return
+        widget = event.widget
+        if (
+            widget is self._inspector_active_input
+            or widget is lv
+            or lv in widget.ancestors
+        ):
+            return
+        lv.display = False
 
-        engine_name = (
-            self._current_queries[0].database if self._current_queries else "MongoDB"
+    @on(Select.Changed, "#inspector-engine-select")
+    def _on_inspector_engine_changed(self, event: Select.Changed) -> None:
+        if event.value is None or event.value == Select.BLANK:
+            return
+        engine = str(event.value)
+        if engine != self._active_engine:
+            self._hide_inspector_suggestions()
+            self._load_engine(engine, run_initial=False)
+
+    @on(Click, "#inspector-change-req-link")
+    def _on_change_requirement_clicked(self, event: Click) -> None:
+        event.stop()
+        self._hide_inspector_suggestions()
+        if not self._current_queries:
+            return
+        active_id = self._active_query.id if self._active_query else ""
+
+        def _after_pick(chosen_id: Optional[str]) -> None:
+            if not chosen_id:
+                return
+            qspec = get_query_by_id(chosen_id)
+            if qspec is not None:
+                self._prepare_query_inputs(qspec, execute_now=False)
+
+        self.app.push_screen(
+            RequirementPickerModal(self._active_engine, self._current_queries, active_id),
+            _after_pick,
         )
-        self.query_one("#admin-queries-heading", Static).update(
-            f"{module['name'].upper()}  {format_engine_badge(engine_name)}  "
-            "[dim](Enter or Ctrl+E to run)[/]"
-        )
 
-        q_list = self.query_one("#admin-queries-list", ListView)
-        q_list.clear()
-        for q in self._current_queries:
-            user_tag = " [bold #d2a8ff]👤[/]" if q.requires_active_user else ""
-            q_list.append(ListItem(Label(f"[bold]{q.title}[/]{user_tag}"), name=q.id))
-
+    def _load_engine(self, engine: str, run_initial: bool = False) -> None:
+        self._active_engine = engine
+        self._current_queries = get_queries_by_database(engine)
         if self._current_queries:
-            q_list.index = 0
             self._prepare_query_inputs(self._current_queries[0], execute_now=run_initial)
 
-    @on(ListView.Highlighted, "#admin-queries-list")
-    def on_query_highlighted(self, event: ListView.Highlighted) -> None:
-        q_list = self.query_one("#admin-queries-list", ListView)
-        if q_list.index is not None and 0 <= q_list.index < len(self._current_queries):
-            target_q = self._current_queries[q_list.index]
-            if self._active_query is None or self._active_query.id != target_q.id:
-                self._prepare_query_inputs(target_q, execute_now=False)
-
-    @on(ListView.Selected, "#admin-queries-list")
-    def on_query_selected(self, event: ListView.Selected) -> None:
-        self._run_current_query()
-
     def _prepare_query_inputs(self, qspec: QuerySpec, execute_now: bool = False) -> None:
+        self._hide_inspector_suggestions()
         self._active_query = qspec
+        self._inspector_active_input = None
+
+        clean_title = _clean_req_title(qspec)
+        user_tag = " [bold #d2a8ff]👤[/]" if qspec.requires_active_user else ""
+        self.query_one("#inspector-req-title", Static).update(
+            f"[bold #79c0ff]Requirement {qspec.req_number}:[/] [bold]{clean_title}[/]{user_tag}  [dim]•[/]"
+        )
+
         ctx_label = self.query_one("#admin-param-context-label", Static)
         session = AuthService().current_session
         active_uname = session.username if session else ""
 
-        for slot_i in range(MAX_PARAM_SLOTS):
-            inp = self.query_one(f"#admin-param-slot-{slot_i}", Input)
-            if slot_i < len(qspec.params):
-                param = qspec.params[slot_i]
-                inp.display = True
-                default_val = param.default
-                if param.name == "username" and not default_val and active_uname:
+        container = self.query_one("#inspector-dynamic-fields", Vertical)
+        container.remove_children()
+
+        params = list(qspec.params)
+        idx = 0
+        while idx < len(params):
+            p = params[idx]
+            if p.name in _INSPECTOR_LONG_FIELDS:
+                default_val = p.default
+                if p.name == "username" and not default_val and active_uname:
                     default_val = active_uname
-                inp.value = default_val
-                inp.placeholder = f"{param.label}: {param.placeholder}"
-                inp.border_title = param.label
-            else:
-                inp.display = False
-                inp.value = ""
+                group = Vertical(classes="inspector-field-group")
+                container.mount(group)
+                group.mount(Label(f"{p.label}:", classes="field-label"))
+                group.mount(
+                    Input(
+                        value=default_val,
+                        placeholder=p.placeholder,
+                        name=p.name,
+                        classes="param-input inspector-param-input inspector-param-full",
+                    )
+                )
+                idx += 1
+                continue
+
+            if idx + 1 < len(params) and params[idx + 1].name not in _INSPECTOR_LONG_FIELDS:
+                p2 = params[idx + 1]
+                row = Horizontal(classes="inline-fields-row inspector-param-row")
+                container.mount(row)
+                for col_p, col_cls in (
+                    (p, "inline-field-col"),
+                    (p2, "inline-field-col inline-field-col-last"),
+                ):
+                    col = Vertical(classes=col_cls)
+                    row.mount(col)
+                    col.mount(Label(f"{col_p.label}:", classes="field-label"))
+                    col.mount(
+                        Input(
+                            value=col_p.default,
+                            placeholder=col_p.placeholder,
+                            name=col_p.name,
+                            classes="param-input inspector-param-input",
+                        )
+                    )
+                idx += 2
+                continue
+
+            group = Vertical(classes="inspector-field-group")
+            container.mount(group)
+            group.mount(Label(f"{p.label}:", classes="field-label"))
+            group.mount(
+                Input(
+                    value=p.default,
+                    placeholder=p.placeholder,
+                    name=p.name,
+                    classes="param-input inspector-param-input inspector-param-full",
+                )
+            )
+            idx += 1
 
         if qspec.params:
             ctx_label.display = False
@@ -1397,19 +1585,143 @@ class AdminScreen(Screen):
 
         if execute_now:
             self._run_current_query()
+        elif self._explain_enabled:
+            self._run_explain_only_worker(qspec.id, self._collect_params())
+
+    @on(Input.Changed, ".inspector-param-input")
+    def _on_inspector_param_changed(self, event: Input.Changed) -> None:
+        if self._inspector_suppress_debounce:
+            return
+        inp = event.input
+        if self.focused is not inp:
+            return
+        kind = _INSPECTOR_DEBOUNCE_FIELDS.get(inp.name or "")
+        if not kind:
+            self._hide_inspector_suggestions()
+            return
+        if self._inspector_debounce_timer is not None:
+            self._inspector_debounce_timer.stop()
+        q = event.value.strip()
+        if not q:
+            lv = self.query_one("#inspector-suggestions-list", ListView)
+            lv.clear()
+            lv.display = False
+            return
+        self._inspector_active_input = inp
+        self._inspector_debounce_timer = self.set_timer(
+            0.4,
+            lambda: self._inspector_debounce_worker(kind, q),
+        )
+
+    @work(thread=True, exclusive=True, group="inspector-debounce")
+    def _inspector_debounce_worker(self, kind: str, query: str) -> None:
+        worker = get_current_worker()
+        items: List[Tuple[str, str]] = []
+        try:
+            mongo = MongoConnection()
+            db = mongo.database if mongo.initialized else None
+            if db is not None:
+                if kind == "movie":
+                    movies = CatalogService().search_movies_local(db, query, limit=8)
+                    for m in movies:
+                        yr = str(m.release_year) if m.release_year else "—"
+                        rt = f"★ {m.rating:.1f}" if m.rating else "★ —"
+                        short_t = _truncate_movie_title(m.title)
+                        items.append(
+                            (m.title, f"{short_t} [dim]({yr})[/]  [bold #f0883e]{rt}[/]")
+                        )
+                elif kind in ("director", "actor"):
+                    col = "directors" if kind == "director" else "actors"
+                    rx = {"$regex": re.escape(query), "$options": "i"}
+                    for doc in db[col].find(
+                        {"name": rx},
+                        {"name": 1, "nationality": 1, "birth_year": 1},
+                    ).limit(8):
+                        n = str(doc.get("name") or "").strip()
+                        if n:
+                            short_n = _truncate_person_name(n)
+                            nat = str(doc.get("nationality") or "").strip()
+                            byear = str(doc.get("birth_year") or "").strip()
+                            meta_parts = [p for p in (nat, byear) if p]
+                            meta_str = f" [dim]({' · '.join(meta_parts)})[/]" if meta_parts else ""
+                            items.append((n, f"{short_n}{meta_str}"))
+                elif kind == "user":
+                    clean_u = query.lstrip("@")
+                    rx = {"$regex": re.escape(clean_u), "$options": "i"}
+                    for doc in db["users"].find({"username": rx}, {"username": 1}).limit(8):
+                        un = str(doc.get("username") or "").strip()
+                        if un:
+                            items.append((un, f"@{un}"))
+                elif kind == "list":
+                    target_user = ""
+                    for inp in self.query(".inspector-param-input"):
+                        if isinstance(inp, Input) and inp.name == "username":
+                            target_user = inp.value.strip().lstrip("@")
+                            break
+                    if not target_user:
+                        session = AuthService().current_session
+                        target_user = session.username if session else ""
+                    if target_user:
+                        udoc = db["users"].find_one(
+                            {"username": target_user}, {"lists": 1}
+                        )
+                        ql = query.lower()
+                        for lst in (udoc or {}).get("lists") or []:
+                            lname = str(lst.get("name") or "").strip()
+                            if lname and ql in lname.lower():
+                                cnt = len(lst.get("movies") or [])
+                                items.append((lname, f"{lname} [dim]({cnt} movies)[/]"))
+        except Exception:
+            pass
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._render_inspector_suggestions, items)
+
+    def _render_inspector_suggestions(self, items: List[Tuple[str, str]]) -> None:
+        lv = self.query_one("#inspector-suggestions-list", ListView)
+        inp = self._inspector_active_input
+        lv.clear()
+        if not items or inp is None or self.focused is not inp:
+            lv.display = False
+            return
+        for full_val, markup in items:
+            lv.append(ListItem(Label(markup), name=full_val))
+        reg = inp.region
+        lv.styles.width = max(24, reg.width)
+        lv.styles.offset = (reg.x, reg.y + reg.height)
+        lv.display = True
+
+    @on(ListView.Selected, "#inspector-suggestions-list")
+    def _on_inspector_suggestion_selected(self, event: ListView.Selected) -> None:
+        chosen = event.item.name or ""
+        inp = self._inspector_active_input
+        if chosen and inp is not None:
+            self._inspector_suppress_debounce = True
+            try:
+                inp.value = chosen
+            finally:
+                self._inspector_suppress_debounce = False
+            inp.focus()
+        self._hide_inspector_suggestions()
+
+    @on(Switch.Changed, "#switch-explain-query")
+    def _on_explain_switch_changed(self, event: Switch.Changed) -> None:
+        self._explain_enabled = bool(event.value)
+        panel = self.query_one("#explain-panel", VerticalScroll)
+        if self._explain_enabled:
+            panel.remove_class("hidden")
+            if self._active_query is not None:
+                self.query_one("#explain-header", Static).update(
+                    f"EXPLAIN QUERY  │  {format_engine_badge(self._active_query.database)}"
+                )
+                self.query_one("#explain-body", Static).update("[dim]Analyzing query plan...[/]")
+                self._run_explain_only_worker(self._active_query.id, self._collect_params())
         else:
-            self.query_one("#inspector-header", Static).update(
-                f"SELECTED: {qspec.title}  │  {format_engine_badge(qspec.database)}  │  "
-                f"Columns: {', '.join(qspec.expected_columns)}"
-            )
+            panel.add_class("hidden")
 
     @on(Button.Pressed, "#btn-admin-execute")
     def on_execute_pressed(self) -> None:
+        self._hide_inspector_suggestions()
         self._run_current_query()
-
-    @on(Button.Pressed, "#btn-toggle-inspector")
-    def on_toggle_inspector_pressed(self) -> None:
-        self.action_toggle_inspector()
 
     @on(Input.Submitted)
     def on_param_submitted(self, event: Input.Submitted) -> None:
@@ -1417,6 +1729,7 @@ class AdminScreen(Screen):
             self._start_seed_process()
             return
         if self.query_one("#admin-tabs", TabbedContent).active == "tab-inspector":
+            self._hide_inspector_suggestions()
             self._run_current_query()
 
     def action_execute_active_query(self) -> None:
@@ -1426,15 +1739,16 @@ class AdminScreen(Screen):
         elif active_tab == "tab-seed":
             self._start_seed_process()
         elif active_tab == "tab-inspector":
+            self._hide_inspector_suggestions()
             self._run_current_query()
 
     def _collect_params(self) -> Dict[str, str]:
         if not self._active_query:
             return {}
         collected: Dict[str, str] = {}
-        for slot_i, p in enumerate(self._active_query.params[:MAX_PARAM_SLOTS]):
-            inp = self.query_one(f"#admin-param-slot-{slot_i}", Input)
-            collected[p.name] = inp.value
+        for inp in self.query(".inspector-param-input"):
+            if isinstance(inp, Input) and inp.name:
+                collected[inp.name] = inp.value
         return collected
 
     def _run_current_query(self) -> None:
@@ -1444,16 +1758,90 @@ class AdminScreen(Screen):
         self.query_one("#admin-results-heading", LoadingSpinner).start_spinner(
             f"Running {self._active_query.title}..."
         )
-        self._execute_req_worker(self._active_query.id, params)
+        self._execute_req_worker(self._active_query.id, params, self._explain_enabled)
+
+    @work(thread=True, exclusive=True, group="admin-explain")
+    def _run_explain_only_worker(self, query_id: str, params: Dict[str, str]) -> None:
+        worker = get_current_worker()
+        exp = explain_query(query_id, params)
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._render_explain_panel, exp)
 
     @work(thread=True, exclusive=True, group="admin-req")
-    def _execute_req_worker(self, query_id: str, params: Dict[str, str]) -> None:
+    def _execute_req_worker(
+        self,
+        query_id: str,
+        params: Dict[str, str],
+        run_explain: bool = False,
+    ) -> None:
         worker = get_current_worker()
         result: QueryResult = execute_query(query_id, params)
+        exp = explain_query(query_id, params) if run_explain else None
         if not worker.is_cancelled:
-            self.app.call_from_thread(self._render_result, result)
+            self.app.call_from_thread(self._render_result, result, exp)
 
-    def _render_result(self, result: QueryResult) -> None:
+    def _render_explain_panel(self, exp: Dict[str, Any]) -> None:
+        header = self.query_one("#explain-header", Static)
+        body = self.query_one("#explain-body", Static)
+        engine = str(exp.get("engine") or self._active_engine)
+        if not exp.get("ok"):
+            header.update(f"EXPLAIN QUERY  │  {format_engine_badge(engine)}")
+            body.update(f"[bold #f85149]✖ Explain unavailable:[/] {exp.get('error', 'Unknown error')}")
+            return
+
+        scan = str(exp.get("scan_type") or "UNKNOWN")
+        if scan in ("IXSCAN", "TEXT_INDEX", "PARTITION_KEY_LOOKUP") or scan.startswith("UID_INDEX_LOOKUP"):
+            scan_badge = f"[bold #3fb950]{scan}[/]"
+        elif scan in ("COLLSCAN", "TABLE_SCAN"):
+            scan_badge = f"[bold #f85149]{scan}[/]"
+        else:
+            scan_badge = f"[bold #f0883e]{scan}[/]"
+
+        header.update(
+            f"EXPLAIN QUERY  │  {format_engine_badge(engine)}  │  Plan: {scan_badge}"
+        )
+
+        lines: List[str] = []
+        if engine == "MongoDB":
+            idxs = ", ".join(exp.get("indexes_used") or []) or "None (full collection scan)"
+            stages = " → ".join(exp.get("stages") or []) or "—"
+            lines.append(f"[dim]Collection     :[/] [bold]{exp.get('collection')}[/]")
+            lines.append(f"[dim]Scan Type      :[/] {scan_badge}")
+            lines.append(f"[dim]Index Used     :[/] [bold #79c0ff]{idxs}[/]")
+            lines.append(f"[dim]Winning Stages :[/] {stages}")
+            lines.append(
+                f"[dim]Stats          :[/] returned=[bold]{exp.get('n_returned')}[/], "
+                f"docsExamined=[bold]{exp.get('docs_examined')}[/], "
+                f"keysExamined=[bold]{exp.get('keys_examined')}[/], "
+                f"ratio=[bold]{exp.get('docs_per_returned')} docs/row[/], "
+                f"rejectedPlans=[bold]{exp.get('rejected_plans')}[/], "
+                f"time=[bold #3fb950]{exp.get('execution_ms')} ms[/]"
+            )
+            lines.append(f"[dim]Filter         :[/] {json.dumps(exp.get('filter') or {}, ensure_ascii=False)}")
+            lines.append(f"[dim]Sort           :[/] {json.dumps(exp.get('sort') or {}, ensure_ascii=False)}")
+        elif engine == "Cassandra":
+            pks = ", ".join(exp.get("partition_keys") or []) or "—"
+            cks = ", ".join(exp.get("clustering_keys") or []) or "—"
+            idxs = ", ".join(exp.get("secondary_indexes") or []) or "None"
+            lines.append(f"[dim]Table             :[/] [bold]{exp.get('table')}[/]")
+            lines.append(f"[dim]Access Pattern    :[/] {scan_badge}")
+            lines.append(f"[dim]Partition Key     :[/] [bold #79c0ff]({pks})[/]")
+            lines.append(f"[dim]Clustering Keys   :[/] ({cks})")
+            lines.append(f"[dim]Secondary Indexes :[/] {idxs}")
+            lines.append(f"[dim]Columns           :[/] {exp.get('columns_count')}")
+        else:
+            preds = exp.get("indexed_predicates") or []
+            lines.append(f"[dim]Access Pattern     :[/] {scan_badge}")
+            lines.append(f"[dim]Traversal Plan     :[/] [bold #d2a8ff]{exp.get('traversal_plan')}[/]")
+            lines.append(f"[dim]Indexed Predicates :[/] {', '.join(preds) if preds else 'None'}")
+
+        body.update("\n".join(lines))
+
+    def _render_result(
+        self,
+        result: QueryResult,
+        exp: Optional[Dict[str, Any]] = None,
+    ) -> None:
         res_heading = self.query_one("#admin-results-heading", LoadingSpinner)
         res_heading.stop_spinner(hide=False)
         res_heading.update(
@@ -1472,29 +1860,8 @@ class AdminScreen(Screen):
             elif isinstance(row, (list, tuple)):
                 table.add_row(*[str(cell) for cell in row])
 
-        insp_header = self.query_one("#inspector-header", Static)
-        insp_header.update(
-            f"TECHNICAL INSPECTOR [F2]  │  {format_engine_badge(result.database)}  │  "
-            f"Source: {format_source_badge(result.data_source)}  │  "
-            f"Latency: [bold #3fb950]{result.execution_ms:.2f} ms[/]"
-        )
-
-        syntax = Syntax(
-            result.raw_query,
-            result.query_language,
-            theme="monokai",
-            line_numbers=True,
-            word_wrap=True,
-        )
-        self.query_one("#inspector-code", Static).update(syntax)
-
-    def action_toggle_inspector(self) -> None:
-        panel = self.query_one("#inspector-panel", VerticalScroll)
-        self._inspector_visible = not self._inspector_visible
-        if self._inspector_visible:
-            panel.remove_class("hidden")
-        else:
-            panel.add_class("hidden")
+        if self._explain_enabled and exp is not None:
+            self._render_explain_panel(exp)
 
     # =========================================================================
     # TAB 3: QUERY CONSOLE
