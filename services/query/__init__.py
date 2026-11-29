@@ -31,6 +31,7 @@ from services.query.QueryExplainService import (
     QueryExplainService,
     build_exact_query_snippets,
     explain_query,
+    explain_raw_query,
 )
 
 __all__ = [
@@ -48,6 +49,7 @@ __all__ = [
     "execute_query",
     "execute_raw_query",
     "explain_query",
+    "explain_raw_query",
     "format_cell_value",
     "get_column_label",
     "get_modules",

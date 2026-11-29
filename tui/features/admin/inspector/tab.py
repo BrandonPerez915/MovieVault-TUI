@@ -397,13 +397,13 @@ class AdminInspectorMixin(Screen):
 
     def _compose_inspector_tab(self) -> ComposeResult:
         with TabPane("Requirements Inspector", id="tab-inspector"):
-            with Vertical(id="main-workspace"):
+            with VerticalScroll(id="main-workspace"):
                 with Horizontal(id="inspector-engine-bar"):
                     yield Label("Engine:", id="inspector-engine-label")
                     yield Select(
                         [
                             ("MongoDB — Catalog, Reviews & Analytics", "MongoDB"),
-                            ("Apache Cassandra — User Activity & History", "Cassandra"),
+                            ("Cassandra — User Activity & History", "Cassandra"),
                             ("Dgraph — Social Graph & Recommendations", "Dgraph"),
                         ],
                         value="MongoDB",
@@ -421,14 +421,7 @@ class AdminInspectorMixin(Screen):
                             )
                         yield Static("", id="inspector-req-subtitle")
                         yield Vertical(id="inspector-dynamic-fields")
-                        with Horizontal(id="inspector-params-actions"):
-                            yield Static("", id="admin-param-context-label")
-                            run_btn = Button("▶ Run", variant="success", id="btn-admin-execute")
-                            run_btn.tooltip = "Shortcut: Ctrl+E"
-                            yield run_btn
-                            with Horizontal(id="inspector-explain-toggle-row"):
-                                yield Label("Explain Query", id="lbl-explain-query")
-                                yield Switch(value=False, id="switch-explain-query")
+                        yield Static("", id="admin-param-context-label")
 
                         with Vertical(id="inspector-format-row"):
                             yield Label("Output Format:", classes="field-label")
@@ -442,8 +435,15 @@ class AdminInspectorMixin(Screen):
                                 id="inspector-output-format-select",
                             )
 
+                        with Horizontal(id="inspector-explain-toggle-row"):
+                            yield Label("Explain Query", id="lbl-explain-query")
+                            yield Switch(value=False, id="switch-explain-query")
+
                         with Horizontal(id="inspector-clear-row"):
                             yield Button("Clear", variant="default", id="btn-inspector-clear")
+                            run_btn = Button("▶ Run", variant="success", id="btn-admin-execute")
+                            run_btn.tooltip = "Shortcut: Ctrl+E"
+                            yield run_btn
 
                     with Vertical(id="inspector-results-col"):
                         with Vertical(id="results-box"):
