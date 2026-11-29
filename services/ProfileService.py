@@ -8,6 +8,7 @@ state (watched, liked, existing review) persisted across runs.
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -553,27 +554,6 @@ class ProfileService:
             return state
 
         try:
-            movie_doc: Optional[Dict[str, Any]] = None
-            if movie_id and ObjectId.is_valid(movie_id):
-                movie_doc = db["movies"].find_one({"_id": ObjectId(movie_id)})
-            if movie_doc is None:
-                movie_doc = db["movies"].find_one(
-                    {"title": {"$regex": f"^{re.escape(clean_title)}$", "$options": "i"}}
-                )
-
-            if movie_doc is not None:
-                state["likes_count"] = int(movie_doc.get("likes") or 0)
-                if clean_user:
-                    liked_by = {str(u).lower() for u in (movie_doc.get("liked_by") or [])}
-                    watched_by = {str(u).lower() for u in (movie_doc.get("watched_by") or [])}
-                    if clean_user.lower() in liked_by:
-                        state["liked"] = True
-                    if clean_user.lower() in watched_by:
-                        state["watched"] = True
-
-            if not clean_user:
-                return state
-
             rx_user = {"$regex": f"^{re.escape(clean_user)}$", "$options": "i"}
             rx_title = {"$regex": f"^{re.escape(clean_title)}$", "$options": "i"}
 
@@ -610,3 +590,481 @@ class ProfileService:
             pass
 
         return state
+
+    def get_friends_feed(
+        self,
+        username: str,
+        limit: int = 50,
+        days: int = 7,
+    ) -> List[Dict[str, Any]]:
+        """
+        Collects recent activity (watched movies, liked movies, and reviews) from
+        the last `days` days: first for followed accounts (`section='following'`),
+        then general community activity (`section='general'`).
+        """
+        clean = (username or "").strip().lstrip("@")
+        if not clean:
+            return []
+
+        db = self._get_mongo_db()
+        if db is None:
+            return []
+
+        try:
+            now = datetime.now(timezone.utc)
+            cutoff = now - timedelta(days=max(1, days))
+
+            def _parse_dt(val: Any) -> Optional[datetime]:
+                if isinstance(val, datetime):
+                    return val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+                raw = str(val or "").strip()
+                if not raw:
+                    return None
+                try:
+                    iso = raw.replace("Z", "+00:00")
+                    dt = datetime.fromisoformat(iso)
+                    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                except Exception:
+                    pass
+                for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                    try:
+                        return datetime.strptime(raw[: len(fmt)], fmt).replace(tzinfo=timezone.utc)
+                    except Exception:
+                        continue
+                return None
+
+            def _norm_ts(val: Any) -> str:
+                dt = _parse_dt(val)
+                if dt is not None:
+                    return dt.strftime("%Y-%m-%d %H:%M")
+                return str(val or "")[:16]
+
+            def _in_window(val: Any) -> bool:
+                dt = _parse_dt(val)
+                return dt is not None and dt >= cutoff
+
+            def _time_ago(val: Any) -> str:
+                dt = _parse_dt(val)
+                if dt is None:
+                    return ""
+                secs = max(0, int((now - dt).total_seconds()))
+                if secs < 60:
+                    return "just now"
+                if secs < 3600:
+                    return f"{secs // 60}m ago"
+                if secs < 86400:
+                    return f"{secs // 3600}h ago"
+                return f"{secs // 86400}d ago"
+
+            def _build_events(
+                user_docs: List[Dict[str, Any]],
+                rev_docs: List[Dict[str, Any]],
+                section: str,
+            ) -> List[Dict[str, Any]]:
+                avatar_by_user: Dict[str, str] = {}
+                ev_list: List[Dict[str, Any]] = []
+
+                for udoc in user_docs:
+                    uname = str(udoc.get("username") or "").strip()
+                    if not uname:
+                        continue
+                    avatar = str(udoc.get("avatar_url") or "")
+                    avatar_by_user[uname.lower()] = avatar
+
+                    for w in (udoc.get("watched_movies") or [])[-15:]:
+                        m_title = str(w.get("title") or "") if isinstance(w, dict) else str(w or "")
+                        m_poster = str(w.get("poster_url") or "") if isinstance(w, dict) else ""
+                        raw_ts = w.get("watched_at") if isinstance(w, dict) else ""
+                        if not m_title or not _in_window(raw_ts):
+                            continue
+                        ev_list.append(
+                            {
+                                "username": uname,
+                                "avatar_url": avatar,
+                                "action": "viewed",
+                                "movie_title": m_title,
+                                "poster_url": m_poster,
+                                "rating": 0.0,
+                                "description": "Viewed",
+                                "detail": "",
+                                "created_at": _norm_ts(raw_ts),
+                                "time_ago": _time_ago(raw_ts),
+                                "section": section,
+                            }
+                        )
+
+                    for lk in (udoc.get("liked_movies") or [])[-15:]:
+                        m_title = str(lk.get("title") or "") if isinstance(lk, dict) else str(lk or "")
+                        m_poster = str(lk.get("poster_url") or "") if isinstance(lk, dict) else ""
+                        raw_ts = lk.get("liked_at") if isinstance(lk, dict) else ""
+                        if not m_title or not _in_window(raw_ts):
+                            continue
+                        ev_list.append(
+                            {
+                                "username": uname,
+                                "avatar_url": avatar,
+                                "action": "liked",
+                                "movie_title": m_title,
+                                "poster_url": m_poster,
+                                "rating": 0.0,
+                                "description": "Liked",
+                                "detail": "",
+                                "created_at": _norm_ts(raw_ts),
+                                "time_ago": _time_ago(raw_ts),
+                                "section": section,
+                            }
+                        )
+
+                for rdoc in rev_docs:
+                    owner = rdoc.get("owner") or {}
+                    movie = rdoc.get("movie") or {}
+                    uname = str(owner.get("username") or "").strip()
+                    m_title = str(movie.get("title") or "").strip()
+                    raw_ts = rdoc.get("created_at")
+                    if not uname or not m_title or not _in_window(raw_ts):
+                        continue
+                    rating = float(rdoc.get("rating") or 0.0)
+                    content = str(rdoc.get("content") or "").strip()
+                    if len(content) > 180:
+                        content = content[:177] + "..."
+                    action_kind = "reviewed" if content else "rated"
+                    ev_list.append(
+                        {
+                            "username": uname,
+                            "avatar_url": avatar_by_user.get(uname.lower(), ""),
+                            "action": action_kind,
+                            "movie_title": m_title,
+                            "poster_url": "",
+                            "rating": rating,
+                            "description": f"{action_kind.capitalize()} (★ {rating:.1f})",
+                            "detail": content if action_kind == "reviewed" else "",
+                            "created_at": _norm_ts(raw_ts),
+                            "time_ago": _time_ago(raw_ts),
+                            "section": section,
+                        }
+                    )
+
+                missing_titles = sorted(
+                    {
+                        ev["movie_title"]
+                        for ev in ev_list
+                        if ev.get("movie_title") and not ev.get("poster_url")
+                    }
+                )
+                if missing_titles:
+                    poster_by_title: Dict[str, str] = {}
+                    for mdoc in db["movies"].find(
+                        {"title": {"$in": missing_titles}},
+                        {"title": 1, "poster_url": 1},
+                    ):
+                        t = str(mdoc.get("title") or "")
+                        p = str(mdoc.get("poster_url") or "")
+                        if t and p:
+                            poster_by_title[t.lower()] = p
+                    for ev in ev_list:
+                        if not ev.get("poster_url"):
+                            ev["poster_url"] = poster_by_title.get(
+                                ev["movie_title"].lower(), ""
+                            )
+
+                ev_list.sort(key=lambda ev: str(ev.get("created_at") or ""), reverse=True)
+                return ev_list[:limit]
+
+            friends = self._collect_following_set(db, clean)
+            friend_lower = {f.lower() for f in friends}
+            following_events: List[Dict[str, Any]] = []
+            if friends:
+                friend_regexes = [
+                    {"$regex": f"^{re.escape(f)}$", "$options": "i"} for f in friends
+                ]
+                f_user_docs = list(
+                    db["users"].find(
+                        {"$or": [{"username": rx} for rx in friend_regexes]},
+                        {"username": 1, "avatar_url": 1, "watched_movies": 1, "liked_movies": 1},
+                    )
+                )
+                f_rev_docs = list(
+                    db["reviews"]
+                    .find({"$or": [{"owner.username": rx} for rx in friend_regexes]})
+                    .sort("created_at", -1)
+                    .limit(limit)
+                )
+                following_events = _build_events(f_user_docs, f_rev_docs, "following")
+
+            # General community section (excluding self & followed users)
+            excluded = friend_lower | {clean.lower()}
+            g_user_docs = [
+                u
+                for u in db["users"]
+                .find({}, {"username": 1, "avatar_url": 1, "watched_movies": 1, "liked_movies": 1})
+                .limit(60)
+                if str(u.get("username") or "").strip().lower() not in excluded
+            ]
+            g_rev_docs = [
+                r
+                for r in db["reviews"].find({}).sort("created_at", -1).limit(limit * 2)
+                if str(((r.get("owner") or {}).get("username")) or "").strip().lower()
+                not in excluded
+            ]
+            general_events = _build_events(g_user_docs, g_rev_docs, "general")
+
+            return following_events + general_events
+        except Exception:
+            return []
+
+    def get_feed_section_page(
+        self,
+        viewer_username: str,
+        action: str,
+        *,
+        skip: int = 0,
+        limit: int = 12,
+        search_query: str = "",
+        scope: str = "all",
+        movie_title: str = "",
+        start_date: str = "",
+        end_date: str = "",
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """
+        Fetches a paginated batch (`skip`, `limit`) of feed activity for a single section
+        (`reviewed`, `viewed`, `liked`, or `rated`), with optional user/movie search filter,
+        scope (`all`, `following`, `general`), explicit `movie_title`, and date range
+        (`start_date` / `end_date` in `YYYY-MM-DD`).
+        Returns `(items, has_more)`.
+        """
+        db = self._get_mongo_db()
+        if db is None:
+            return [], False
+
+        clean_viewer = (viewer_username or "").strip().lstrip("@")
+        clean_search = (search_query or "").strip().lstrip("@").lower()
+        clean_movie = (movie_title or "").strip().lower()
+        clean_action = (action or "reviewed").strip().lower()
+        clean_scope = (scope or "all").strip().lower()
+        skip = max(0, int(skip))
+        limit = max(1, int(limit))
+
+        try:
+            now = datetime.now(timezone.utc)
+
+            def _parse_dt(val: Any) -> Optional[datetime]:
+                if isinstance(val, datetime):
+                    return val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+                raw = str(val or "").strip()
+                if not raw:
+                    return None
+                try:
+                    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                except Exception:
+                    pass
+                for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                    try:
+                        return datetime.strptime(raw[: len(fmt)], fmt).replace(tzinfo=timezone.utc)
+                    except Exception:
+                        continue
+                return None
+
+            start_dt = _parse_dt(start_date) if (start_date or "").strip() else None
+            end_dt = _parse_dt(end_date) if (end_date or "").strip() else None
+            if end_dt is not None and len((end_date or "").strip()) <= 10:
+                end_dt = end_dt.replace(hour=23, minute=59, second=59)
+
+            def _in_date_range(val: Any) -> bool:
+                if start_dt is None and end_dt is None:
+                    return True
+                dt = _parse_dt(val)
+                if dt is None:
+                    return False
+                if start_dt is not None and dt < start_dt:
+                    return False
+                if end_dt is not None and dt > end_dt:
+                    return False
+                return True
+
+            def _time_ago(val: Any) -> str:
+                dt = _parse_dt(val)
+                if dt is None:
+                    return ""
+                secs = max(0, int((now - dt).total_seconds()))
+                if secs < 60:
+                    return "just now"
+                if secs < 3600:
+                    return f"{secs // 60}m ago"
+                if secs < 86400:
+                    return f"{secs // 3600}h ago"
+                return f"{secs // 86400}d ago"
+
+            def _norm_ts(val: Any) -> str:
+                dt = _parse_dt(val)
+                return dt.strftime("%Y-%m-%d %H:%M") if dt is not None else str(val or "")[:16]
+
+            friends = self._collect_following_set(db, clean_viewer) if clean_viewer else set()
+            friend_lower = {f.lower() for f in friends}
+
+            def _user_allowed(uname: str) -> bool:
+                ul = uname.lower()
+                if clean_scope == "following":
+                    return ul in friend_lower
+                if clean_scope == "general":
+                    return ul not in friend_lower and ul != clean_viewer.lower()
+                return True
+
+            events: List[Dict[str, Any]] = []
+
+            if clean_action in ("reviewed", "rated"):
+                query: Dict[str, Any] = {}
+                if clean_action == "reviewed":
+                    query["content"] = {"$exists": True, "$ne": ""}
+                else:
+                    query["rating"] = {"$gt": 0}
+
+                if clean_scope == "following":
+                    if not friends:
+                        return [], False
+                    query["$or"] = [
+                        {"owner.username": {"$regex": f"^{re.escape(f)}$", "$options": "i"}}
+                        for f in friends
+                    ]
+
+                if clean_search:
+                    rx = {"$regex": re.escape(clean_search), "$options": "i"}
+                    search_clause = {"$or": [{"owner.username": rx}, {"movie.title": rx}]}
+                    query = {"$and": [query, search_clause]} if query else search_clause
+
+                if clean_movie:
+                    movie_clause = {"movie.title": {"$regex": re.escape(clean_movie), "$options": "i"}}
+                    query = {"$and": [query, movie_clause]} if query else movie_clause
+
+                if start_dt is not None or end_dt is not None:
+                    date_cond: Dict[str, Any] = {}
+                    if start_dt is not None:
+                        date_cond["$gte"] = start_dt
+                    if end_dt is not None:
+                        date_cond["$lte"] = end_dt
+                    date_clause = {"created_at": date_cond}
+                    query = {"$and": [query, date_clause]} if query else date_clause
+
+                # If general scope, filter excluded users in Python after fetch or via $nin
+                if clean_scope == "general":
+                    excluded_list = list(friend_lower | ({clean_viewer.lower()} if clean_viewer else set()))
+                    if excluded_list:
+                        rx_excl = [re.compile(f"^{re.escape(u)}$", re.IGNORECASE) for u in excluded_list]
+                        excl_clause = {"owner.username": {"$nin": rx_excl}}
+                        query = {"$and": [query, excl_clause]} if query else excl_clause
+
+                cursor = (
+                    db["reviews"]
+                    .find(query)
+                    .sort("created_at", -1)
+                    .skip(skip)
+                    .limit(limit + 1)
+                )
+                docs = list(cursor)
+                has_more = len(docs) > limit
+                for rdoc in docs[:limit]:
+                    owner = rdoc.get("owner") or {}
+                    movie = rdoc.get("movie") or {}
+                    uname = str(owner.get("username") or "").strip()
+                    m_title = str(movie.get("title") or "").strip()
+                    if not uname or not m_title:
+                        continue
+                    rating = float(rdoc.get("rating") or 0.0)
+                    content = str(rdoc.get("content") or "").strip()
+                    if len(content) > 160:
+                        content = content[:157] + "..."
+                    raw_ts = rdoc.get("created_at")
+                    events.append(
+                        {
+                            "username": uname,
+                            "avatar_url": "",
+                            "action": clean_action,
+                            "movie_title": m_title,
+                            "poster_url": "",
+                            "rating": rating,
+                            "description": f"{clean_action.capitalize()} (★ {rating:.1f})",
+                            "detail": content if clean_action == "reviewed" else "",
+                            "created_at": _norm_ts(raw_ts),
+                            "time_ago": _time_ago(raw_ts),
+                        }
+                    )
+
+            else:
+                # "viewed" (watched_movies) or "liked" (liked_movies)
+                arr_field = "watched_movies" if clean_action == "viewed" else "liked_movies"
+                ts_field = "watched_at" if clean_action == "viewed" else "liked_at"
+                user_query: Dict[str, Any] = {arr_field: {"$exists": True, "$ne": []}}
+                if clean_scope == "following":
+                    if not friends:
+                        return [], False
+                    user_query["$or"] = [
+                        {"username": {"$regex": f"^{re.escape(f)}$", "$options": "i"}}
+                        for f in friends
+                    ]
+
+                all_ev: List[Dict[str, Any]] = []
+                for udoc in db["users"].find(
+                    user_query,
+                    {"username": 1, "avatar_url": 1, arr_field: 1},
+                ):
+                    uname = str(udoc.get("username") or "").strip()
+                    if not uname or not _user_allowed(uname):
+                        continue
+                    avatar = str(udoc.get("avatar_url") or "")
+                    for item in (udoc.get(arr_field) or []):
+                        m_title = str(item.get("title") or "") if isinstance(item, dict) else str(item or "")
+                        if not m_title:
+                            continue
+                        if clean_search and clean_search not in uname.lower() and clean_search not in m_title.lower():
+                            continue
+                        if clean_movie and clean_movie not in m_title.lower():
+                            continue
+                        m_poster = str(item.get("poster_url") or "") if isinstance(item, dict) else ""
+                        raw_ts = item.get(ts_field) if isinstance(item, dict) else ""
+                        if not _in_date_range(raw_ts):
+                            continue
+                        all_ev.append(
+                            {
+                                "username": uname,
+                                "avatar_url": avatar,
+                                "action": clean_action,
+                                "movie_title": m_title,
+                                "poster_url": m_poster,
+                                "rating": 0.0,
+                                "description": clean_action.capitalize(),
+                                "detail": "",
+                                "created_at": _norm_ts(raw_ts),
+                                "time_ago": _time_ago(raw_ts),
+                            }
+                        )
+
+                all_ev.sort(key=lambda ev: str(ev.get("created_at") or ""), reverse=True)
+                has_more = len(all_ev) > skip + limit
+                events = all_ev[skip : skip + limit]
+
+            # Batch-resolve missing avatars & movie posters for this <= 12 batch
+            missing_users = sorted({ev["username"] for ev in events if ev["username"] and not ev["avatar_url"]})
+            if missing_users:
+                av_map: Dict[str, str] = {}
+                for udoc in db["users"].find({"username": {"$in": missing_users}}, {"username": 1, "avatar_url": 1}):
+                    un = str(udoc.get("username") or "")
+                    if un and udoc.get("avatar_url"):
+                        av_map[un.lower()] = str(udoc["avatar_url"])
+                for ev in events:
+                    if not ev["avatar_url"]:
+                        ev["avatar_url"] = av_map.get(ev["username"].lower(), "")
+
+            missing_titles = sorted({ev["movie_title"] for ev in events if ev["movie_title"] and not ev["poster_url"]})
+            if missing_titles:
+                p_map: Dict[str, str] = {}
+                for mdoc in db["movies"].find({"title": {"$in": missing_titles}}, {"title": 1, "poster_url": 1}):
+                    t = str(mdoc.get("title") or "")
+                    if t and mdoc.get("poster_url"):
+                        p_map[t.lower()] = str(mdoc["poster_url"])
+                for ev in events:
+                    if not ev["poster_url"]:
+                        ev["poster_url"] = p_map.get(ev["movie_title"].lower(), "")
+
+            return events, has_more
+        except Exception:
+            return [], False

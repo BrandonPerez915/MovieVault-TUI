@@ -2,31 +2,46 @@
 MovieVault — Database Population Script (`data/populate.py`).
 
 Populates the database with:
-1. 50 popular movies from TMDB recursively (including their actors and directors).
-2. 30 test users with varied watchlists, descriptions, watched movies, movie likes, and reviews.
-3. Rich user-to-user social interactions (follows and cross-user review likes).
-4. Exports the created usernames, emails, and passwords to `users.txt`.
+1. N popular movies from TMDB recursively (including their actors and directors).
+2. The default admin account (`admin` / `admin123`, `role="admin"`).
+3. M test users with varied watchlists, descriptions, watched movies, movie likes, and reviews.
+4. Rich user-to-user social interactions (follows and cross-user review likes).
+5. Exports all accounts (admin + demo users) to `users.md`.
 
 Usage:
-    ./.venv/bin/python data/populate.py
+    python populate.py --movies 50 --users 50
+    python data/populate.py --movies 50 --users 30
 """
 
 from __future__ import annotations
 
+import argparse
 import random
+import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from databases import MongoConnection, close_all_connections
 from services.ActionService import ActionService
-from services.AuthService import AuthService, UserSession
+from services.AuthService import (
+    AuthService,
+    DEFAULT_ADMIN_EMAIL,
+    DEFAULT_ADMIN_PASSWORD,
+    DEFAULT_ADMIN_USERNAME,
+    UserSession,
+    generate_dicebear_avatar_url,
+)
 from services.CatalogService import CatalogService
 from services.TMDBService import TMDBService
 from config import ROOT_DIR
 
 TARGET_MOVIES = 50
 TARGET_USERS = 30
-OUTPUT_USERS_FILE = ROOT_DIR / "users.txt"
+OUTPUT_USERS_FILE = ROOT_DIR / "users.md"
 
 USER_PROFILES: List[Tuple[str, str]] = [
     ("cinephile_alex", "Alex!Vault01"),
@@ -133,10 +148,11 @@ def populate_movies(db: Any, target_count: int = TARGET_MOVIES) -> List[Dict[str
 
 
 def create_test_users(
+    database: Any,
     auth: AuthService,
     profiles: List[Tuple[str, str]],
 ) -> List[Tuple[UserSession, str]]:
-    """Registers (or logs in) all 30 test users and returns `(session, raw_password)` pairs."""
+    """Registers (or logs in) test users, ensuring each has a random DiceBear avatar."""
     print(f"\n=== [2/4] Creating {len(profiles)} test users ===")
     sessions: List[Tuple[UserSession, str]] = []
 
@@ -147,6 +163,13 @@ def create_test_users(
             ok_login, login_session, login_msg = auth.login(username, password)
             if ok_login and login_session is not None:
                 session = login_session
+                if not session.avatar_url:
+                    dicebear_url = generate_dicebear_avatar_url(username)
+                    database["users"].update_one(
+                        {"username": username},
+                        {"$set": {"avatar_url": dicebear_url}},
+                    )
+                    session.avatar_url = dicebear_url
                 print(f"  [{index}/{len(profiles)}] [EXISTING] @{username}")
             else:
                 print(f"  [{index}/{len(profiles)}] [WARN] @{username}: {msg} | {login_msg}")
@@ -232,7 +255,7 @@ def populate_user_activity(
 
             # Ensure watched without toggling off if already watched
             movie_document = database["movies"].find_one({"_id": movie["_id"]}, {"watched_by": 1, "liked_by": 1})
-            watched_by = {str(u).lower() for u in ((movie_document or {}).get("watched_by") or [])}
+            watched_by = {str(user).lower() for user in ((movie_document or {}).get("watched_by") or [])}
 
             if session.username.lower() not in watched_by:
                 actions.mark_movie_watched(session, title)
@@ -293,43 +316,119 @@ def populate_social_interactions(
     print(f"  Summary -> follows_created={total_follows}, review_likes_created={total_review_likes}")
 
 
+def build_user_profiles(count: int) -> List[Tuple[str, str]]:
+    """Returns `count` `(username, password)` tuples, extending beyond the built-in 30 if needed."""
+    count = max(0, count)
+    profiles = list(USER_PROFILES[:count])
+    extra_idx = len(profiles) + 1
+    while len(profiles) < count:
+        profiles.append((f"movie_fan_{extra_idx:02d}", f"Vault!User{extra_idx:02d}"))
+        extra_idx += 1
+    return profiles
+
+
 def export_users_file(
     users: List[Tuple[UserSession, str]],
     output_path: Path = OUTPUT_USERS_FILE,
+    include_admin: bool = True,
 ) -> Path:
-    """Writes all created test users and their passwords to `users.txt`."""
+    """Writes the admin account and all created test users to a Markdown table (`users.md`)."""
     lines = [
         "# MovieVault Demo Users",
-        "# Format: username | email | password",
-        "#" + "-" * 60,
+        "",
+        "| # | Username | Email | Password | Role |",
+        "| - | -------- | ----- | -------- | ---- |",
     ]
+    row_num = 1
+    if include_admin:
+        lines.append(
+            f"| {row_num} | `{DEFAULT_ADMIN_USERNAME}` | `{DEFAULT_ADMIN_EMAIL}` | "
+            f"`{DEFAULT_ADMIN_PASSWORD}` | **admin** |"
+        )
+        row_num += 1
+
     for session, password in users:
         email = session.email or f"{session.username}@movievault.demo"
-        lines.append(f"{session.username} | {email} | {password}")
+        role = "**admin**" if session.is_admin else "user"
+        lines.append(
+            f"| {row_num} | `{session.username}` | `{email}` | `{password}` | {role} |"
+        )
+        row_num += 1
 
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"\n✔ Exported {len(users)} users to {output_path}")
+    total_exported = len(users) + (1 if include_admin else 0)
+    print(f"\n✔ Exported {total_exported} accounts to {output_path}")
     return output_path
 
 
-def run_populate(seed: int = 42) -> int:
+def run_populate(
+    movies_count: int = TARGET_MOVIES,
+    users_count: int = TARGET_USERS,
+    seed: int = 42,
+    output_path: Path = OUTPUT_USERS_FILE,
+) -> int:
     random_generator = random.Random(seed)
     database = _connect_mongo()
-    movies = populate_movies(database, target_count=TARGET_MOVIES)
+    movies = populate_movies(database, target_count=max(1, movies_count))
 
     auth = AuthService()
     actions = ActionService()
 
-    users = create_test_users(auth, USER_PROFILES[:TARGET_USERS])
-    created_reviews = populate_user_activity(database, actions, users, movies, random_generator)
-    populate_social_interactions(database, actions, users, created_reviews, random_generator)
-    export_users_file(users, OUTPUT_USERS_FILE)
+    print("\n=== Ensuring default admin account ===")
+    auth.ensure_default_admin()
+    print(f"  [ADMIN] @{DEFAULT_ADMIN_USERNAME} ({DEFAULT_ADMIN_EMAIL})")
+
+    profiles = build_user_profiles(users_count)
+    users = create_test_users(database, auth, profiles)
+    if users:
+        created_reviews = populate_user_activity(database, actions, users, movies, random_generator)
+        populate_social_interactions(database, actions, users, created_reviews, random_generator)
+    export_users_file(users, output_path, include_admin=True)
     return 0
 
 
-def main() -> None:
-    run_populate()
-    close_all_connections()
+def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Populate MovieVault databases with TMDB movies, an admin user, and demo users."
+    )
+    parser.add_argument(
+        "--movies",
+        type=int,
+        default=TARGET_MOVIES,
+        help=f"Number of popular movies to populate from TMDB (default: {TARGET_MOVIES}).",
+    )
+    parser.add_argument(
+        "--users",
+        type=int,
+        default=TARGET_USERS,
+        help=f"Number of demo users to create (default: {TARGET_USERS}).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for reproducible activity (default: 42).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=OUTPUT_USERS_FILE,
+        help=f"Output Markdown file path (default: {OUTPUT_USERS_FILE.name}).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: List[str] | None = None) -> None:
+    args = parse_args(argv)
+    try:
+        run_populate(
+            movies_count=args.movies,
+            users_count=args.users,
+            seed=args.seed,
+            output_path=args.output,
+        )
+    finally:
+        close_all_connections()
 
 
 if __name__ == "__main__":

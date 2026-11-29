@@ -8,8 +8,11 @@ creation in Dgraph.
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import random
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
+import uuid
 
 import bcrypt
 from bson import ObjectId
@@ -26,6 +29,44 @@ DEMO_DEFAULT_PASSWORD = "demo123"
 DEFAULT_ADMIN_USERNAME = "admin"
 DEFAULT_ADMIN_EMAIL = "admin@movievault.local"
 DEFAULT_ADMIN_PASSWORD = "admin123"
+
+DICEBEAR_STYLES: Tuple[str, ...] = (
+    "adventurer",
+    "avataaars",
+    "bottts",
+    "lorelei",
+    "notionists",
+    "personas",
+    "pixel-art",
+    "thumbs",
+)
+DICEBEAR_BG_COLORS: Tuple[str, ...] = (
+    "b6e3f4",
+    "c0aede",
+    "d1d4f9",
+    "ffd5dc",
+    "ffdfbf",
+)
+
+
+def generate_dicebear_avatar_url(
+    seed: str = "",
+    *,
+    style: Optional[str] = None,
+) -> str:
+    """
+    Builds a DiceBear HTTP API v10 PNG avatar URL (`size=128`) using a random
+    style and background color (or explicit `style` when provided).
+    """
+    chosen_style = style or random.choice(DICEBEAR_STYLES)
+    base_seed = (seed or "").strip()
+    unique_seed = f"{base_seed}-{uuid.uuid4().hex[:6]}" if base_seed else uuid.uuid4().hex[:12]
+    encoded_seed = quote(unique_seed, safe="")
+    bg = random.choice(DICEBEAR_BG_COLORS)
+    return (
+        f"https://api.dicebear.com/10.x/{chosen_style}/png"
+        f"?seed={encoded_seed}&size=128&backgroundColor={bg}"
+    )
 
 
 @dataclass
@@ -169,6 +210,7 @@ class AuthService:
                 "email": DEFAULT_ADMIN_EMAIL,
                 "password_hash": hash_password(DEFAULT_ADMIN_PASSWORD),
                 "role": "admin",
+                "avatar_url": generate_dicebear_avatar_url(DEFAULT_ADMIN_USERNAME, style="bottts"),
                 "created_at": now,
                 "lists": [],
             }
@@ -252,6 +294,7 @@ class AuthService:
                 email=user_doc.get("email", ""),
                 lists_count=len(user_doc.get("lists", [])),
                 is_live_db=True,
+                avatar_url=str(user_doc.get("avatar_url") or ""),
                 role=role,
             )
             self._current_session = session
@@ -301,12 +344,14 @@ class AuthService:
 
         pwd_hash = hash_password(password)
         now = datetime.now(timezone.utc)
+        default_avatar = generate_dicebear_avatar_url(clean_user)
 
         new_doc: Dict[str, Any] = {
             "username": clean_user,
             "email": clean_email,
             "password_hash": pwd_hash,
             "role": "user",
+            "avatar_url": default_avatar,
             "created_at": now,
             "lists": [],
         }
@@ -324,6 +369,7 @@ class AuthService:
                 email=clean_email,
                 lists_count=0,
                 is_live_db=True,
+                avatar_url=default_avatar,
             )
             self._current_session = session
             if SettingsService().remember_session:
@@ -356,6 +402,7 @@ class AuthService:
                 email=doc.get("email", ""),
                 lists_count=len(doc.get("lists", [])),
                 is_live_db=True,
+                avatar_url=str(doc.get("avatar_url") or ""),
                 role=role,
             )
             self._current_session = session

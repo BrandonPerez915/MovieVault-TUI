@@ -213,11 +213,13 @@ class EditProfileModal(BaseModal[Optional[UserSession]]):
             )
             yield Static("", id="edit-profile-feedback", classes="modal-feedback")
 
-            yield Label("Username:")
-            yield Input(value=cur_user, placeholder="e.g. cinephile_ana", id="inp-edit-username")
-
-            yield Label("Email:")
-            yield Input(value=cur_email, placeholder="e.g. ana@movievault.com", id="inp-edit-email")
+            with Horizontal(classes="modal-row"):
+                with Vertical(classes="modal-col"):
+                    yield Label("Username:")
+                    yield Input(value=cur_user, placeholder="e.g. cinephile_ana", id="inp-edit-username")
+                with Vertical(classes="modal-col"):
+                    yield Label("Email:")
+                    yield Input(value=cur_email, placeholder="e.g. ana@movievault.com", id="inp-edit-email")
 
             yield Label("Profile photo (local path or URL, optional):")
             yield Input(
