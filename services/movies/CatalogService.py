@@ -24,7 +24,7 @@ from pymongo import ASCENDING, DESCENDING
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
-from services.TMDBService import TMDBService
+from services.movies.TMDBService import TMDBService
 
 
 @dataclass

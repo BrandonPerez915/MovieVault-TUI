@@ -17,7 +17,7 @@ from pymongo import DESCENDING
 from pymongo.database import Database
 
 from databases.mongodb import MongoConnection
-from services.CatalogService import MovieSummary
+from services.movies.CatalogService import MovieSummary
 
 
 @dataclass

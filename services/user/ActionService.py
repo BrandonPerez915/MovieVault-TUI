@@ -18,9 +18,9 @@ from pymongo.database import Database
 
 from databases.mongodb import MongoConnection
 from databases.dgraph import DgraphConnection
-from services.AuthService import UserSession
-from services.CatalogService import CatalogService
-from services.SettingsService import SettingsService
+from services.user.AuthService import UserSession
+from services.movies.CatalogService import CatalogService
+from services.user.SettingsService import SettingsService
 
 
 def _safe_object_id(hex_id: Optional[str]) -> ObjectId:

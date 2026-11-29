@@ -12,10 +12,11 @@ Command line options:
 import sys
 
 from databases import get_databases_status, MongoConnection, close_all_connections
-from services.AuthService import AuthService
-from services.CatalogService import CatalogService
-from services.PosterService import PosterService
-from services.QueryService import QUERIES, execute_query
+from services.user.AuthService import AuthService
+from services.movies.CatalogService import CatalogService
+from services.movies.PosterService import PosterService
+from services.query.QueryCatalogService import QUERIES
+from services.query.QueryExecutorService import execute_query
 from tui.app import MovieVaultApp
 
 

@@ -18,7 +18,7 @@ import requests
 from rich_pixels import HalfcellRenderer, Pixels
 
 from config import ROOT_DIR
-from services.TMDBService import TMDBService
+from services.movies.TMDBService import TMDBService
 
 CACHE_DIR = ROOT_DIR / "data" / "cache" / "posters"
 PUBLIC_DIR = ROOT_DIR / "public"

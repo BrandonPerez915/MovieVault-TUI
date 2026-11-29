@@ -26,8 +26,8 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from databases import MongoConnection, close_all_connections
-from services.ActionService import ActionService
-from services.AuthService import (
+from services.user.ActionService import ActionService
+from services.user.AuthService import (
     AuthService,
     DEFAULT_ADMIN_EMAIL,
     DEFAULT_ADMIN_PASSWORD,
@@ -35,8 +35,8 @@ from services.AuthService import (
     UserSession,
     generate_dicebear_avatar_url,
 )
-from services.CatalogService import CatalogService
-from services.TMDBService import TMDBService
+from services.movies.CatalogService import CatalogService
+from services.movies.TMDBService import TMDBService
 from config import ROOT_DIR
 
 TARGET_MOVIES = 50

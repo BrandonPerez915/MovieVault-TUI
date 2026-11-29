@@ -23,7 +23,7 @@ from pymongo.errors import DuplicateKeyError
 
 from databases.mongodb import MongoConnection
 from databases.dgraph import DgraphConnection
-from services.SettingsService import SettingsService
+from services.user.SettingsService import SettingsService
 
 DEMO_DEFAULT_PASSWORD = "demo123"
 DEFAULT_ADMIN_USERNAME = "admin"
