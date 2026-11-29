@@ -957,21 +957,59 @@ class CatalogService:
         self,
         db: Optional[Database],
         per_genre_limit: int = 16,
+        filters: Optional[Dict[str, str]] = None,
     ) -> Tuple[List[Tuple[str, List[MovieSummary]]], int]:
         """
         Groups catalog movies by genre (ordered by `impact_score` descending)
-        for the Netflix-style Home screen. Returns `(genre_sections, total_movies)`.
+        for the Netflix-style Home screen. Supports optional `filters`
+        (`genre`, `min_rating`, `actor`, `director`, `year_from`, `year_to`,
+        `country`, `language`). Returns `(genre_sections, total_movies)`.
         """
         if db is None:
             return [], 0
         try:
-            total = db["movies"].count_documents({})
+            query: Dict[str, Any] = {}
+            f = filters or {}
+            genre_f = (f.get("genre") or "").strip()
+            actor_f = (f.get("actor") or "").strip()
+            director_f = (f.get("director") or "").strip()
+            country_f = (f.get("country") or "").strip()
+            lang_f = (f.get("language") or "").strip()
+            min_rating_f = (f.get("min_rating") or "").strip()
+            year_from_f = (f.get("year_from") or "").strip()
+            year_to_f = (f.get("year_to") or "").strip()
+
+            if genre_f:
+                query["genres"] = {"$regex": re.escape(genre_f), "$options": "i"}
+            if actor_f:
+                query["cast.name"] = {"$regex": re.escape(actor_f), "$options": "i"}
+            if director_f:
+                query["directors.name"] = {"$regex": re.escape(director_f), "$options": "i"}
+            if country_f:
+                query["countries"] = {"$regex": re.escape(country_f), "$options": "i"}
+            if lang_f:
+                rx_lang = {"$regex": re.escape(lang_f), "$options": "i"}
+                query["$or"] = [{"language.original": rx_lang}, {"language.availables": rx_lang}]
+            if min_rating_f:
+                try:
+                    query["rating"] = {"$gte": float(min_rating_f)}
+                except ValueError:
+                    pass
+            year_cond: Dict[str, int] = {}
+            if year_from_f.isdigit():
+                year_cond["$gte"] = int(year_from_f)
+            if year_to_f.isdigit():
+                year_cond["$lte"] = int(year_to_f)
+            if year_cond:
+                query["release_year"] = year_cond
+
+            total = db["movies"].count_documents(query)
             if total == 0:
                 return [], 0
             cursor = (
                 db["movies"]
                 .find(
-                    {},
+                    query,
                     {
                         "title": 1,
                         "release_year": 1,

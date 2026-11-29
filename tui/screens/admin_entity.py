@@ -909,18 +909,27 @@ class AdminEntityScreen(Screen[Optional[str]]):
                 elif self._kind == "review":
                     db["reviews"].delete_one({"_id": self._doc["_id"]})
                 else:
-                    oid = self._doc["_id"]
-                    db["movies"].delete_one({"_id": oid})
-                    db["reviews"].delete_many({"$or": [{"movie.id": oid}, {"movie.title": self._doc.get("title", "")}]})
+                    from tui.screens.admin_movies import delete_movie_cascade
+
+                    delete_movie_cascade(db, self._doc["_id"], str(self._doc.get("title") or ""))
                 show_success_toast(self, f"{self._kind.capitalize()} deleted from MongoDB")
                 self.dismiss("deleted")
             except Exception as exc:
                 show_error_toast(self, f"Error deleting {self._kind}: {exc}")
 
+        if self._kind == "movie":
+            mtitle = str(self._doc.get("title") or "Untitled")
+            confirm_msg = (
+                f"Permanently delete '{mtitle}' from MongoDB? This action will also remove "
+                "all the reviews, likes, watches and it will be remove from every lists that include it"
+            )
+        else:
+            confirm_msg = f"Permanently delete this {self._kind} from MongoDB?"
+
         self.app.push_screen(
             ConfirmModal(
                 title=f"Delete {self._kind.capitalize()}",
-                message=f"Permanently delete this {self._kind} from MongoDB?",
+                message=confirm_msg,
                 confirm_label="Delete",
                 confirm_variant="error",
             ),

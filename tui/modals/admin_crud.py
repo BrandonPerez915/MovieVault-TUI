@@ -44,15 +44,34 @@ class AdminEditModal(ModalScreen[Optional[Dict[str, str]]]):
         self._fields = fields
 
     def compose(self) -> ComposeResult:
+        wide_keys = {"title", "email", "synopsis", "bio", "content"}
         with Vertical(id="admin-edit-modal-card", classes="modal-card"):
             yield Static(f"[bold #58a6ff]{self._title}[/]", classes="panel-heading")
             with VerticalScroll(id="admin-edit-scroll"):
-                for key, label, val, multiline in self._fields:
+                idx = 0
+                while idx < len(self._fields):
+                    key, label, val, multiline = self._fields[idx]
+                    is_wide = multiline or key in wide_keys
+                    if not is_wide and idx + 1 < len(self._fields):
+                        next_key, next_label, next_val, next_multi = self._fields[idx + 1]
+                        next_wide = next_multi or next_key in wide_keys
+                        if not next_wide:
+                            with Horizontal(classes="inline-fields-row"):
+                                with Vertical(classes="inline-field-col"):
+                                    yield Label(label)
+                                    yield Input(value=val, id=f"admin-edit-{key}")
+                                with Vertical(classes="inline-field-col inline-field-col-last"):
+                                    yield Label(next_label)
+                                    yield Input(value=next_val, id=f"admin-edit-{next_key}")
+                            idx += 2
+                            continue
+
                     yield Label(label)
                     if multiline:
                         yield TextArea(val, id=f"admin-edit-{key}", classes="admin-edit-textarea")
                     else:
                         yield Input(value=val, id=f"admin-edit-{key}")
+                    idx += 1
             with Horizontal(id="admin-edit-actions", classes="modal-actions"):
                 yield Button("Save Changes", variant="success", id="btn-admin-edit-save")
                 yield Button("Cancel [Esc]", variant="default", id="btn-admin-edit-cancel")
