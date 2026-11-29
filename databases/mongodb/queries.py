@@ -4,24 +4,26 @@ MongoDB queries repository for MovieVault (backend/databases/mongodb/queries.py)
 Implements the official MongoDB queries with a Cache-Aside /
 Read-Through strategy to TMDB via `CatalogService` and full utilization
 of the indexes defined in `backend/databases/mongodb/schema.py`:
-- `actors`: `idx_actors_name`
-- `directors`: `idx_directors_name`
+- `actors`: `idx_actors_name`, `idx_actors_tmdb_id_unique`
+- `directors`: `idx_directors_name`, `idx_directors_tmdb_id_unique`
 - `movies`:
-  - `idx_decade_lang_impact`: `[("language.original", 1), ("impact_score", -1), ("decade", 1)]`
-  - `idx_genre_impact`: `[("genres", 1), ("impact_score", -1)]`
-  - `idx_country_impact`: `[("countries", 1), ("impact_score", -1)]`
-  - `idx_rating_director_decade_impact`: `[("rating", 1), ("directors.name", 1), ("decade", 1), ("impact_score", -1)]`
-  - `idx_title_synopsis_impact`: `[("title", "text"), ("synopsis", "text"), ("impact_score", -1)]`
-  - `idx_cast_name_impact`: `[("cast.name", 1), ("impact_score", -1)]`
-  - `idx_directors_name_impact`: `[("directors.name", 1), ("impact_score", -1)]`
-  - `idx_impact_score`: `[("impact_score", -1)]`
+  - `idx_movies_lang_impact_decade_title`: `[("language.original", 1), ("impact_score", -1), ("decade", 1), ("title", 1)]`
+  - `idx_movies_genre_impact`: `[("genres", 1), ("impact_score", -1)]`
+  - `idx_movies_country_impact`: `[("countries", 1), ("impact_score", -1)]`
+  - `idx_movies_director_impact_rating_decade`: `[("directors.name", 1), ("impact_score", -1), ("rating", 1), ("decade", 1)]`
+  - `idx_movies_text_title_synopsis`: `[("title", "text"), ("synopsis", "text")]`
+  - `idx_movies_cast_impact`: `[("cast.name", 1), ("impact_score", -1)]`
+  - `idx_movies_impact_score`: `[("impact_score", -1)]`
+  - `idx_movies_added_date_desc`: `[("added_date", -1)]`
+  - `idx_movies_tmdb_id_unique`: `[("tmdb_id", 1)]` (unique, partial)
 - `reviews`:
-  - `idx_movie_likes_comments`: `[("movie.title", 1), ("likes", -1), ("comments_count", -1)]`
-  - `idx_text_review_content`: `[("content", "text")]`
-  - `idx_username_created_at`: `[("owner.username", 1), ("created_at", 1)]`
+  - `idx_reviews_movie_title_likes_comments`: `[("movie.title", 1), ("likes", -1), ("comments_count", -1)]`
+  - `idx_reviews_movie_id_created_at`: `[("movie.id", 1), ("created_at", -1)]`
+  - `idx_reviews_text_content`: `[("content", "text")]`
+  - `idx_reviews_owner_created_at`: `[("owner.username", 1), ("created_at", 1)]`
 - `users`:
-  - `idx_unique_username`: `[("username", 1)]`
-  - `idx_unique_email`: `[("email", 1)]`
+  - `idx_users_username_unique`: `[("username", 1)]`
+  - `idx_users_email_unique`: `[("email", 1)]`
 """
 
 from collections import Counter
@@ -36,8 +38,8 @@ from pymongo.database import Database
 from config import MONGO_DATABASE_NAME, MONGO_URL
 from databases.mongodb.connection import MongoConnection
 from databases.mongodb.schema import MongoSchema
-from services.CatalogService import CatalogService
-from services.SettingsService import SettingsService
+from services.movies.CatalogService import CatalogService
+from services.user.SettingsService import SettingsService
 
 try:
     global_database: Optional[Database] = MongoConnection.instance(
@@ -368,7 +370,7 @@ class MoviesRepository:
         if language:
             filters["language.original"] = language
         if title:
-            filters["$text"] = {"$search": title}
+            filters["title"] = {"$regex": re.escape(title), "$options": "i"}
 
         try:
             rows, total = self._paginated_find(filters, page, page_size, database=active_database)

@@ -5,7 +5,7 @@ Defines JSON Schema validators for dedicated collections ('movies', 'reviews',
 ensuring relational integrity in a document-based architecture.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, List
 from pymongo import ASCENDING, DESCENDING, TEXT
 from pymongo.collection import Collection
 from pymongo.database import Database
@@ -111,95 +111,156 @@ class MongoSchema:
                 pass
 
     @staticmethod
+    def _ensure_compound_index(
+        collection: Any,
+        keys: List[tuple],
+        name: str,
+        **kwargs: Any,
+    ) -> None:
+        """
+        Ensures a named compound index matches `keys`. If an existing index with
+        the same name has a legacy key definition, drops it and recreates it.
+        """
+        try:
+            existing = collection.index_information()
+            if name in existing:
+                current_keys = [tuple(k) for k in (existing[name].get("key") or [])]
+                if current_keys != list(keys):
+                    collection.drop_index(name)
+            collection.create_index(keys, name=name, **kwargs)
+        except OperationFailure:
+            try:
+                collection.drop_index(name)
+            except Exception:
+                pass
+            collection.create_index(keys, name=name, **kwargs)
+
+    @staticmethod
     def create_indexes(database: Database) -> None:
         """
-        Creates optimal indexes in MongoDB to satisfy the requirements across collections:
-        - actors: index on name (`idx_actors_name`)
-        - directors: index on name (`idx_directors_name`)
+        Creates ESR-optimized indexes in MongoDB across all collections using a
+        consistent `idx_<collection>_<fields>` naming convention:
+        - actors:
+            `idx_actors_name`, `idx_actors_tmdb_id_unique`
+        - directors:
+            `idx_directors_name`, `idx_directors_tmdb_id_unique`
         - movies:
-            compound indexes for language.original/impact_score/decade (`idx_decade_lang_impact`),
-            genres/impact_score (`idx_genre_impact`), countries/impact_score (`idx_country_impact`),
-            rating/directors.name/decade/impact_score (`idx_rating_director_decade_impact`),
-            text index on title + synopsis + impact_score (`idx_title_synopsis_impact`),
-            cast.name/impact_score (`idx_cast_name_impact`),
-            directors.name/impact_score (`idx_directors_name_impact`),
-            and single-field index on impact_score (`idx_impact_score`).
+            `idx_movies_lang_impact_decade_title` (Req 1 — ESR),
+            `idx_movies_genre_impact` (Req 2 — ESR),
+            `idx_movies_country_impact` (Req 2 — ESR),
+            `idx_movies_director_impact_rating_decade` (Req 2/3/6 — ESR),
+            `idx_movies_cast_impact` (Req 6/7 — ESR),
+            `idx_movies_text_title_synopsis` (Req 4 — TEXT),
+            `idx_movies_impact_score` (default impact sort),
+            `idx_movies_added_date_desc` (recently added feed/home),
+            `idx_movies_tmdb_id_unique` (catalog ingestion lookup)
         - reviews:
-            movie.title/likes/comments_count (`idx_movie_likes_comments`),
-            text index on content (`idx_text_review_content`),
-            and owner.username/created_at (`idx_username_created_at`).
+            `idx_reviews_movie_title_likes_comments` (Req 5),
+            `idx_reviews_movie_id_created_at` (detail view & cascade delete),
+            `idx_reviews_owner_created_at` (Req 8 & profile),
+            `idx_reviews_text_content` (Req 5 — TEXT)
         - users:
-            unique indexes on username (`idx_unique_username`) and email (`idx_unique_email`).
+            `idx_users_username_unique`, `idx_users_email_unique`
         """
+        tmdb_partial = {"tmdb_id": {"$exists": True, "$type": "int"}}
+
         # INDEXES FOR 'actors' COLLECTION
         actors = database["actors"]
         actors.create_index([("name", ASCENDING)], name="idx_actors_name")
+        MongoSchema._ensure_compound_index(
+            actors,
+            [("tmdb_id", ASCENDING)],
+            name="idx_actors_tmdb_id_unique",
+            unique=True,
+            partialFilterExpression=tmdb_partial,
+        )
 
         # INDEXES FOR 'directors' COLLECTION
         directors = database["directors"]
         directors.create_index([("name", ASCENDING)], name="idx_directors_name")
+        MongoSchema._ensure_compound_index(
+            directors,
+            [("tmdb_id", ASCENDING)],
+            name="idx_directors_tmdb_id_unique",
+            unique=True,
+            partialFilterExpression=tmdb_partial,
+        )
 
         # INDEXES FOR 'movies' COLLECTION
         movies = database["movies"]
 
-        # Requirement 1: Search by decade range and language, sorted by impact
-        movies.create_index(
+        # Requirement 1: Search by language (E), impact_score (S), decade & title (R)
+        MongoSchema._ensure_compound_index(
+            movies,
             [
                 ("language.original", ASCENDING),
                 ("impact_score", DESCENDING),
                 ("decade", ASCENDING),
+                ("title", ASCENDING),
             ],
-            name="idx_decade_lang_impact",
+            name="idx_movies_lang_impact_decade_title",
         )
 
-        # Requirement 2: Filter by genre, country, sorted by impact
+        # Requirement 2: Filter by genre / country (E), sorted by impact (S)
         movies.create_index(
             [("genres", ASCENDING), ("impact_score", DESCENDING)],
-            name="idx_genre_impact",
+            name="idx_movies_genre_impact",
         )
         movies.create_index(
             [("countries", ASCENDING), ("impact_score", DESCENDING)],
-            name="idx_country_impact",
+            name="idx_movies_country_impact",
         )
 
-        # Requirement 3: Filter by rating, director, decade, sorted by impact
-        movies.create_index(
+        # Requirement 2 (director), 3 & 6: Director (E), impact_score (S), rating & decade (R)
+        MongoSchema._ensure_compound_index(
+            movies,
             [
-                ("rating", ASCENDING),
                 ("directors.name", ASCENDING),
-                ("decade", ASCENDING),
                 ("impact_score", DESCENDING),
+                ("rating", ASCENDING),
+                ("decade", ASCENDING),
             ],
-            name="idx_rating_director_decade_impact",
+            name="idx_movies_director_impact_rating_decade",
         )
 
-        # Requirement 1 & 4: Single compound TEXT index on movie title and synopsis, sorted by impact.
-        # Note: `language_override="text_language"` prevents collision with the `language: {original, availables}` object field.
+        # Requirement 4: Full-text search on movie title and synopsis.
+        # `language_override="text_language"` prevents collision with the `language` object field.
         MongoSchema._ensure_single_text_index(
             movies,
             [
                 ("title", TEXT),
                 ("synopsis", TEXT),
-                ("impact_score", DESCENDING),
             ],
-            name="idx_title_synopsis_impact",
+            name="idx_movies_text_title_synopsis",
             default_language="english",
             language_override="text_language",
             weights={"title": 10, "synopsis": 1},
         )
 
-        # Requirement 6 & 7: Indexes for cast actor name and director name, sorted by impact score
+        # Requirement 6 & 7: Cast actor name (E), sorted by impact score (S)
         movies.create_index(
             [("cast.name", ASCENDING), ("impact_score", DESCENDING)],
-            name="idx_cast_name_impact",
-        )
-        movies.create_index(
-            [("directors.name", ASCENDING), ("impact_score", DESCENDING)],
-            name="idx_directors_name_impact",
+            name="idx_movies_cast_impact",
         )
 
-        # Single-field index on impact score
-        movies.create_index([("impact_score", DESCENDING)], name="idx_impact_score")
+        # Default impact sort & Recently Added feed/home sort
+        movies.create_index(
+            [("impact_score", DESCENDING)],
+            name="idx_movies_impact_score",
+        )
+        movies.create_index(
+            [("added_date", DESCENDING)],
+            name="idx_movies_added_date_desc",
+        )
+
+        # Catalog ingestion & TMDB deduplication
+        MongoSchema._ensure_compound_index(
+            movies,
+            [("tmdb_id", ASCENDING)],
+            name="idx_movies_tmdb_id_unique",
+            unique=True,
+            partialFilterExpression=tmdb_partial,
+        )
 
         # INDEXES FOR 'reviews' COLLECTION
         reviews = database["reviews"]
@@ -210,31 +271,34 @@ class MongoSchema:
                 ("likes", DESCENDING),
                 ("comments_count", DESCENDING),
             ],
-            name="idx_movie_likes_comments",
+            name="idx_reviews_movie_title_likes_comments",
         )
-
+        # Movie detail reviews lookup & cascade deletion by movie.id
+        reviews.create_index(
+            [("movie.id", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_reviews_movie_id_created_at",
+        )
         # Requirement 5: Keyword text search on review content
         MongoSchema._ensure_single_text_index(
             reviews,
             [("content", TEXT)],
-            name="idx_text_review_content",
+            name="idx_reviews_text_content",
             default_language="english",
             language_override="text_language",
         )
-
         # Requirement 8 & User profile historical reviews lookup
         reviews.create_index(
             [("owner.username", ASCENDING), ("created_at", ASCENDING)],
-            name="idx_username_created_at",
+            name="idx_reviews_owner_created_at",
         )
 
         # INDEXES FOR 'users' COLLECTION
         users = database["users"]
         users.create_index(
-            [("username", ASCENDING)], unique=True, name="idx_unique_username"
+            [("username", ASCENDING)], unique=True, name="idx_users_username_unique"
         )
         users.create_index(
-            [("email", ASCENDING)], unique=True, name="idx_unique_email"
+            [("email", ASCENDING)], unique=True, name="idx_users_email_unique"
         )
 
     @staticmethod
