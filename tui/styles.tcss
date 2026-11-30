@@ -2124,6 +2124,11 @@ FeedFiltersModal, HomeFiltersModal, AdminUserListModal {
     display: none;
 }
 
+.feed-section-block, #home-foryou-section {
+    width: 100%;
+    height: auto;
+}
+
 #tab-feed {
     height: 1fr;
 }

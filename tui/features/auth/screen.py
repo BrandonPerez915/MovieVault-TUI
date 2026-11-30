@@ -2,16 +2,21 @@
 Login and Registration Screen for MovieVault (backend/tui/screens/auth_screen.py).
 """
 
-from textual import on
+from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal
+from textual.containers import Container, Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Button, Footer, Input, Label, Static
+from textual.worker import get_current_worker
 
+from config import MONGO_HOST, MONGO_PORT
+from databases import is_mongodb_reachable
+from databases.mongodb import MongoConnection
+from services.movies.CatalogService import CatalogService
 from services.user.AuthService import AuthService
 from tui.features.help import HelpScreen
-from tui.shared.widgets.toast import show_error_toast
+from tui.shared.widgets.toast import show_error_toast, show_success_toast
 from tui.shared.widgets.figlet_header import FigletHeader
 
 
@@ -22,7 +27,6 @@ class AuthScreen(Screen):
         Binding("f1", "open_help", "Help", show=True, priority=True),
         Binding("ctrl+r", "toggle_register", "Toggle Login/Register", show=True, priority=True),
         Binding("ctrl+g", "continue_guest", "Explore (User)", show=True, priority=True),
-        Binding("ctrl+a", "open_admin", "Admin Panel", show=False, priority=True),
         Binding("ctrl+q", "app.quit", "Quit", show=True, priority=True),
     ]
 
@@ -35,6 +39,22 @@ class AuthScreen(Screen):
             "[bold #58a6ff]∅ MOVIEVAULT[/]  │  [dim]Your cinematic diary[/]",
             id="top-bar",
         )
+        with Vertical(id="auth-mongo-offline-box", classes="guest-gate-box"):
+            with Vertical(classes="guest-gate-card"):
+                yield Static(
+                    "[bold #f85149]MongoDB is not reachable[/]",
+                    classes="guest-gate-title",
+                )
+                yield Static(
+                    f"[dim]Could not connect to MongoDB at {MONGO_HOST}:{MONGO_PORT}. "
+                    "Make sure the MongoDB Docker container is running and click Reconnect.[/]",
+                    id="auth-mongo-offline-msg",
+                    classes="guest-gate-subtitle",
+                )
+                with Horizontal(classes="guest-gate-actions"):
+                    yield Button("Reconnect", variant="primary", id="btn-auth-mongo-reconnect")
+                    yield Button("Quit", variant="error", id="btn-auth-quit")
+
         with Container(id="auth-card"):
             yield FigletHeader(
                 "MovieVault",
@@ -80,8 +100,52 @@ class AuthScreen(Screen):
                 yield Button("Explore [Ctrl+G]", variant="warning", id="btn-guest")
 
     def on_mount(self) -> None:
+        self.query_one("#auth-mongo-offline-box", Vertical).display = False
         self._sync_mode_visibility()
-        self.query_one("#input-username", Input).focus()
+        self._check_mongo_worker(reset=False)
+
+    @work(thread=True, exclusive=True, group="auth-mongo-check")
+    def _check_mongo_worker(self, reset: bool = False) -> None:
+        worker = get_current_worker()
+        ok = is_mongodb_reachable(reset=reset)
+        if ok:
+            try:
+                mongo = MongoConnection()
+                if mongo.initialized and mongo.database is not None:
+                    CatalogService().ensure_indexes(mongo.database)
+            except Exception:
+                pass
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._apply_mongo_status, ok, reset)
+
+    def _apply_mongo_status(self, ok: bool, was_retry: bool) -> None:
+        offline_box = self.query_one("#auth-mongo-offline-box", Vertical)
+        auth_card = self.query_one("#auth-card", Container)
+        btn = self.query_one("#btn-auth-mongo-reconnect", Button)
+        btn.disabled = False
+        if ok:
+            offline_box.display = False
+            auth_card.display = True
+            self.query_one("#input-username", Input).focus()
+            if was_retry:
+                show_success_toast(self.app, "Connected to MongoDB!")
+        else:
+            auth_card.display = False
+            offline_box.display = True
+            if was_retry:
+                show_error_toast(
+                    self.app,
+                    f"MongoDB is still unreachable at {MONGO_HOST}:{MONGO_PORT}.",
+                )
+
+    @on(Button.Pressed, "#btn-auth-mongo-reconnect")
+    def _on_auth_mongo_reconnect(self) -> None:
+        self.query_one("#btn-auth-mongo-reconnect", Button).disabled = True
+        self._check_mongo_worker(reset=True)
+
+    @on(Button.Pressed, "#btn-auth-quit")
+    def _on_auth_quit(self) -> None:
+        self.app.exit()
 
     def _sync_mode_visibility(self) -> None:
         lbl_email = self.query_one("#lbl-email", Label)
@@ -124,9 +188,6 @@ class AuthScreen(Screen):
 
     def action_continue_guest(self) -> None:
         self.app.switch_screen("home")
-
-    def action_open_admin(self) -> None:
-        self.app.switch_screen("admin")
 
     @on(Button.Pressed, "#btn-toggle-mode")
     def on_toggle_pressed(self) -> None:

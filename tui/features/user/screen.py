@@ -258,6 +258,8 @@ class HomeScreen(
             if action == "profile":
                 self.query_one("#user-tabs", TabbedContent).active = "tab-profile"
                 self._refresh_my_profile()
+            elif action == "switch_admin_view":
+                self.app.switch_screen("admin")
             elif action == "review":
                 self.action_open_review_modal()
             elif action == "lists":
@@ -272,7 +274,7 @@ class HomeScreen(
             elif action == "logout":
                 self.action_logout()
 
-        self.app.push_screen(UserMenuModal(session), _after)
+        self.app.push_screen(UserMenuModal(session, current_view="user"), _after)
 
 
     def _refresh_my_profile(self) -> None:
@@ -322,11 +324,19 @@ class HomeScreen(
 
     def action_goto_tab(self, tab_id: str) -> None:
         tabs = self.query_one("#user-tabs", TabbedContent)
+        self.set_focus(None)
         tabs.active = tab_id
+        self.call_after_refresh(self._ensure_user_tab_active, tab_id)
         if tab_id == "tab-lists":
             self._load_my_lists()
         elif tab_id == "tab-profile":
             self._refresh_my_profile()
+
+    def _ensure_user_tab_active(self, tab_id: str) -> None:
+        tabs = self.query_one("#user-tabs", TabbedContent)
+        if tabs.active != tab_id:
+            self.set_focus(None)
+            tabs.active = tab_id
 
     def action_focus_search(self) -> None:
         tabs = self.query_one("#user-tabs", TabbedContent)

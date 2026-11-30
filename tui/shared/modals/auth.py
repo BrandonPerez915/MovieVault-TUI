@@ -2,7 +2,7 @@
 Letterboxd-style interactive modals for MovieVault (backend/tui/modals.py).
 """
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from textual import on
 from textual.app import ComposeResult
@@ -81,18 +81,40 @@ class UserMenuModal(BaseModal[Optional[str]]):
         Binding("escape", "cancel", "Close", show=True),
     ]
 
-    def __init__(self, session: Optional[UserSession]) -> None:
+    def __init__(
+        self,
+        session: Optional[UserSession],
+        current_view: Literal["user", "admin"] = "user",
+    ) -> None:
         super().__init__()
         self._session = session
+        self._current_view: Literal["user", "admin"] = current_view
 
     def compose(self) -> ComposeResult:
         uname = f"@{self._session.username}" if self._session else "Explorer Mode"
         logout_label = "🚪 Log Out" if self._session else "🔑 Sign In"
+        is_admin = bool(
+            self._session is not None
+            and (getattr(self._session, "is_admin", False) or getattr(self._session, "role", "") == "admin")
+        )
         with Vertical(id="user-menu-card"):
             with Horizontal(id="user-menu-header"):
                 yield Static(f"[bold #79c0ff]{uname}[/]", id="user-menu-title")
                 yield Button("✕", id="btn-close-user-menu")
-            yield Button("👤 View Profile", id="menu-act-profile", classes="user-menu-item")
+            if self._current_view == "admin":
+                yield Button(
+                    "🎬 Switch to User View",
+                    id="menu-act-switch-user-view",
+                    classes="user-menu-item",
+                )
+            else:
+                yield Button("👤 View Profile", id="menu-act-profile", classes="user-menu-item")
+                if is_admin:
+                    yield Button(
+                        "🛡️ Switch to Admin View",
+                        id="menu-act-switch-admin-view",
+                        classes="user-menu-item",
+                    )
             yield Button("⚙️ Settings", id="menu-act-settings", classes="user-menu-item")
             yield Button("❓ Help", id="menu-act-help", classes="user-menu-item")
             yield Button(logout_label, variant="error", id="menu-act-logout", classes="user-menu-item")
@@ -100,6 +122,14 @@ class UserMenuModal(BaseModal[Optional[str]]):
     @on(Button.Pressed, "#btn-close-user-menu")
     def _on_close(self) -> None:
         self.dismiss(None)
+
+    @on(Button.Pressed, "#menu-act-switch-user-view")
+    def _on_switch_user_view(self) -> None:
+        self.dismiss("switch_user_view")
+
+    @on(Button.Pressed, "#menu-act-switch-admin-view")
+    def _on_switch_admin_view(self) -> None:
+        self.dismiss("switch_admin_view")
 
     @on(Button.Pressed, "#menu-act-profile")
     def _on_profile(self) -> None:

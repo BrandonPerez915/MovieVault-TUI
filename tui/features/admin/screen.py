@@ -140,7 +140,7 @@ class AdminScreen(
         session = AuthService().current_session
 
         def _after(action: Optional[str]) -> None:
-            if action == "profile":
+            if action == "switch_user_view":
                 self.app.switch_screen("home")
             elif action == "settings":
                 self.app.push_screen(SettingsScreen())
@@ -149,14 +149,23 @@ class AdminScreen(
             elif action == "logout":
                 self.action_logout()
 
-        self.app.push_screen(UserMenuModal(session), _after)
+        self.app.push_screen(UserMenuModal(session, current_view="admin"), _after)
 
     # =========================================================================
     # GLOBAL NAVIGATION ACTIONS
     # =========================================================================
 
     def action_goto_tab(self, tab_id: str) -> None:
-        self.query_one("#admin-tabs", TabbedContent).active = tab_id
+        tabs = self.query_one("#admin-tabs", TabbedContent)
+        self.set_focus(None)
+        tabs.active = tab_id
+        self.call_after_refresh(self._ensure_admin_tab_active, tab_id)
+
+    def _ensure_admin_tab_active(self, tab_id: str) -> None:
+        tabs = self.query_one("#admin-tabs", TabbedContent)
+        if tabs.active != tab_id:
+            self.set_focus(None)
+            tabs.active = tab_id
 
     def action_open_help(self) -> None:
         self.app.push_screen(HelpScreen())
