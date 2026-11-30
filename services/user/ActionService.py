@@ -68,25 +68,29 @@ class ActionService:
         along with its directors and cast before referencing it.
         """
         clean_title = movie_title.strip()
-        movie_doc = db["movies"].find_one(
-            {"$text": {"$search": f'"{clean_title}"'}},
-            {"_id": 1, "title": 1, "poster_url": 1},
-        )
+        projection = {"_id": 1, "title": 1, "poster_url": 1}
+        exact_rx = {"$regex": f"^{re.escape(clean_title)}$", "$options": "i"}
+        movie_doc = None
+        if ObjectId.is_valid(clean_title):
+            movie_doc = db["movies"].find_one({"_id": ObjectId(clean_title)}, projection)
+        if not movie_doc:
+            movie_doc = db["movies"].find_one({"title": clean_title}, projection)
         if not movie_doc:
             movie_doc = db["movies"].find_one(
-                {"title": {"$regex": f"^{re.escape(clean_title)}$", "$options": "i"}},
-                {"_id": 1, "title": 1, "poster_url": 1},
+                {"$text": {"$search": f'"{clean_title}"'}, "title": exact_rx},
+                projection,
             )
+        if not movie_doc:
+            movie_doc = db["movies"].find_one({"title": exact_rx}, projection)
         if not movie_doc:
             CatalogService().fallback_by_title(db, clean_title, limit=3)
-            movie_doc = db["movies"].find_one(
-                {"$text": {"$search": clean_title}},
-                {"_id": 1, "title": 1, "poster_url": 1},
-            )
+            movie_doc = db["movies"].find_one({"title": clean_title}, projection)
+            if not movie_doc:
+                movie_doc = db["movies"].find_one({"title": exact_rx}, projection)
             if not movie_doc:
                 movie_doc = db["movies"].find_one(
                     {"title": {"$regex": re.escape(clean_title), "$options": "i"}},
-                    {"_id": 1, "title": 1, "poster_url": 1},
+                    projection,
                 )
         if movie_doc:
             return (

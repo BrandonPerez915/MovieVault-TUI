@@ -333,9 +333,19 @@ class MoviesRepository:
                 if document and (document.get("movie") or {}).get("title"):
                     return str(document["movie"]["title"])
 
+            exact_rx = {"$regex": f"^{re.escape(title)}$", "$options": "i"}
             movie_document = active_database["movies"].find_one(
-                {"$text": {"$search": f'"{title}"'}}, {"title": 1}
+                {"title": title}, {"title": 1}
             )
+            if not movie_document:
+                movie_document = active_database["movies"].find_one(
+                    {"$text": {"$search": f'"{title}"'}, "title": exact_rx},
+                    {"title": 1},
+                )
+            if not movie_document:
+                movie_document = active_database["movies"].find_one(
+                    {"title": exact_rx}, {"title": 1}
+                )
             if movie_document and movie_document.get("title"):
                 return str(movie_document["title"])
         except Exception:
@@ -873,9 +883,24 @@ class MoviesRepository:
                     movie_title = (review.get("movie") or {}).get("title", "")
 
                     if movie_title:
+                        exact_rx = {
+                            "$regex": f"^{re.escape(movie_title)}$",
+                            "$options": "i",
+                        }
                         found = active_database["movies"].find_one(
-                            {"$text": {"$search": f'"{movie_title}"'}}
+                            {"title": movie_title}
                         )
+                        if not found:
+                            found = active_database["movies"].find_one(
+                                {
+                                    "$text": {"$search": f'"{movie_title}"'},
+                                    "title": exact_rx,
+                                }
+                            )
+                        if not found:
+                            found = active_database["movies"].find_one(
+                                {"title": exact_rx}
+                            )
 
                         if found:
                             movie_documents = [found]

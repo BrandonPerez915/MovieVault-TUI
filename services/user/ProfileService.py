@@ -92,12 +92,14 @@ class ProfileService:
             elif raw_id and ObjectId.is_valid(str(raw_id)):
                 doc = db["movies"].find_one({"_id": ObjectId(str(raw_id))})
             if doc is None and clean_title:
-                # Use idx_title_synopsis_impact ($text) first
-                doc = db["movies"].find_one({"$text": {"$search": f'"{clean_title}"'}})
-            if doc is None and clean_title:
-                doc = db["movies"].find_one(
-                    {"title": {"$regex": f"^{re.escape(clean_title)}$", "$options": "i"}}
-                )
+                exact_rx = {"$regex": f"^{re.escape(clean_title)}$", "$options": "i"}
+                doc = db["movies"].find_one({"title": clean_title})
+                if doc is None:
+                    doc = db["movies"].find_one(
+                        {"$text": {"$search": f'"{clean_title}"'}, "title": exact_rx}
+                    )
+                if doc is None:
+                    doc = db["movies"].find_one({"title": exact_rx})
         except Exception:
             doc = None
 

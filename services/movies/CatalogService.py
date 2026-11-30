@@ -1055,19 +1055,24 @@ class CatalogService:
         clean = movie_id_or_title.strip()
         doc: Optional[Dict[str, Any]] = None
         try:
+            exact_rx = {"$regex": f"^{re.escape(clean)}$", "$options": "i"}
             if ObjectId.is_valid(clean):
                 doc = db["movies"].find_one({"_id": ObjectId(clean)})
             if doc is None:
-                # Use idx_title_synopsis_impact ($text) first
-                doc = db["movies"].find_one({"$text": {"$search": f'"{clean}"'}})
+                doc = db["movies"].find_one({"title": clean})
             if doc is None:
+                # Narrow candidates via idx_title_synopsis_impact ($text) while enforcing exact title match
                 doc = db["movies"].find_one(
-                    {"title": {"$regex": f"^{re.escape(clean)}$", "$options": "i"}}
+                    {"$text": {"$search": f'"{clean}"'}, "title": exact_rx}
                 )
+            if doc is None:
+                doc = db["movies"].find_one({"title": exact_rx})
             if doc is None:
                 # Attempt TMDB fallback if not present in MongoDB
                 self.fallback_by_title(db, clean, limit=3)
-                doc = db["movies"].find_one({"$text": {"$search": clean}})
+                doc = db["movies"].find_one({"title": clean})
+                if doc is None:
+                    doc = db["movies"].find_one({"title": exact_rx})
                 if doc is None:
                     doc = db["movies"].find_one(
                         {"title": {"$regex": re.escape(clean), "$options": "i"}}
@@ -1232,13 +1237,13 @@ class CatalogService:
             "genres": 1,
             "impact_score": 1,
         }
-        doc = db["movies"].find_one(
-            {"$text": {"$search": f'"{clean}"'}},
-            projection,
-        )
+        exact_rx = {"$regex": f"^{re.escape(clean)}$", "$options": "i"}
+        doc = db["movies"].find_one({"title": clean}, projection)
         if doc is None:
             doc = db["movies"].find_one(
-                {"title": {"$regex": f"^{re.escape(clean)}$", "$options": "i"}},
+                {"$text": {"$search": f'"{clean}"'}, "title": exact_rx},
                 projection,
             )
+        if doc is None:
+            doc = db["movies"].find_one({"title": exact_rx}, projection)
         return self._doc_to_summary(doc) if doc else None
