@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from config import TMDB_API_URL, TMDB_IMAGE_URL, TMDB_READ_ACCESS_TOKEN
+from services.logger import log_error, log_info
 
 
 class TMDBService:
@@ -89,23 +90,32 @@ class TMDBService:
 
         self._throttle()
         url = f"{self._base_url}/{path.lstrip('/')}"
-        response = self._session.get(
-            url,
-            headers=self._headers(),
-            params=params or {},
-            timeout=self._timeout,
-        )
-        if response.status_code == 429:
-            retry_after = float(response.headers.get("Retry-After", "1.5"))
-            time.sleep(min(retry_after, 5.0))
+        t0 = time.perf_counter()
+        try:
             response = self._session.get(
                 url,
                 headers=self._headers(),
                 params=params or {},
                 timeout=self._timeout,
             )
-        response.raise_for_status()
-        return response.json()
+            if response.status_code == 429:
+                retry_after = float(response.headers.get("Retry-After", "1.5"))
+                time.sleep(min(retry_after, 5.0))
+                response = self._session.get(
+                    url,
+                    headers=self._headers(),
+                    params=params or {},
+                    timeout=self._timeout,
+                )
+            response.raise_for_status()
+            ms = (time.perf_counter() - t0) * 1000.0
+            param_str = f" {params}" if params else ""
+            log_info(f"TMDB GET /{path.lstrip('/')}{param_str} -> {response.status_code} ({ms:.1f} ms)")
+            return response.json()
+        except Exception as exc:
+            ms = (time.perf_counter() - t0) * 1000.0
+            log_error(f"TMDB GET /{path.lstrip('/')} failed ({ms:.1f} ms): {exc}")
+            raise
 
     def popular(self, page: int = 1) -> List[Dict[str, Any]]:
         """Fetches a page of popular movies (`/movie/popular`)."""
