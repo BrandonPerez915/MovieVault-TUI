@@ -4,10 +4,12 @@ Ensures a single shared instance of DgraphClient and DgraphClientStub via gRPC t
 application lifecycle, managing graph traversals, mutations, and query execution.
 """
 import socket
+from typing import Optional
 from pydgraph import DgraphClient, DgraphClientStub
 
 from config import DGRAPH_HOST, DGRAPH_PORT, DGRAPH_URL
 from databases.connection import BaseConnection
+from services.logger import log_info, log_warning
 
 
 class DgraphConnection(BaseConnection):
@@ -20,37 +22,44 @@ class DgraphConnection(BaseConnection):
         self,
         endpoint: str = DGRAPH_URL,
     ) -> None:
-        if getattr(self, "_initialized", False):
+        if getattr(self, "_attempted", False):
             return
 
         lock = self._locks.get(self.__class__, self._creation_lock)
         with lock:
-            if getattr(self, "_initialized", False):
+            if getattr(self, "_attempted", False):
                 return
+            self._stub: Optional[DgraphClientStub] = None
+            self._client: Optional[DgraphClient] = None
+            host, port = DGRAPH_HOST, DGRAPH_PORT
             try:
                 super().__init__(endpoint)
                 # Fast TCP reachability probe before creating lazy gRPC stub
-                host, port = DGRAPH_HOST, DGRAPH_PORT
                 if ":" in self.endpoint:
                     raw_h, raw_p = self.endpoint.rsplit(":", 1)
                     host = raw_h or host
                     if raw_p.isdigit():
                         port = int(raw_p)
-                with socket.create_connection((host, port), timeout=1.5):
+                with socket.create_connection((host, port), timeout=1.0):
                     pass
-                self._stub: DgraphClientStub = DgraphClientStub(self.endpoint)
-                self._client: DgraphClient = DgraphClient(self._stub)
+                self._stub = DgraphClientStub(self.endpoint)
+                self._client = DgraphClient(self._stub)
                 self._client.check_version()
                 self._initialized = True
-            except Exception:
-                if hasattr(self, "_stub") and self._stub:
+                self._attempted = True
+                log_info(f"Dgraph Connected on {host}:{port}")
+            except Exception as exc:
+                if self._stub is not None:
                     try:
                         self._stub.close()
                     except Exception:
                         pass
-                self._instances.pop(self.__class__, None)
+                self._stub = None
+                self._client = None
                 self._initialized = False
-                raise ConnectionError(f"Failed to connect to Dgraph at {self.endpoint}. Please check that the Dgraph server is running and accessible.")
+                self._attempted = True
+                log_warning(f"Dgraph Connection failed on {host}:{port}: {exc}")
+                raise ConnectionError(f"Failed to connect to Dgraph at {host}:{port}. Please check that the Dgraph server is running and accessible.")
 
 
     @classmethod

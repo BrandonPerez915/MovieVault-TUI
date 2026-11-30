@@ -37,6 +37,7 @@ class BaseConnection(ABC):
                 if cls not in cls._instances:
                     instance = super().__new__(cls)
                     instance._initialized = False
+                    instance._attempted = False
                     cls._instances[cls] = instance
 
         return cls._instances[cls]
@@ -62,6 +63,11 @@ class BaseConnection(ABC):
         """Returns True if the connection instance has finished initialization."""
         return getattr(self, "_initialized", False)
 
+    @property
+    def attempted(self) -> bool:
+        """Returns True if a connection attempt has already been made."""
+        return getattr(self, "_attempted", False)
+
     @classmethod
     @abstractmethod
     def instance(cls: type[Self], *args: Any, **kwargs: Any) -> Self:
@@ -70,6 +76,11 @@ class BaseConnection(ABC):
             cls(*args, **kwargs)
         return cls._instances[cls]
 
+    @classmethod
+    def reconnect(cls: type[Self], *args: Any, **kwargs: Any) -> Self:
+        """Explicitly resets the singleton and attempts a fresh connection."""
+        cls.reset_instance()
+        return cls(*args, **kwargs)
 
     @abstractmethod
     def close(self) -> None:
@@ -79,6 +90,7 @@ class BaseConnection(ABC):
         with lock:
             self._instances.pop(cls, None)
             self._initialized = False
+            self._attempted = False
 
     @classmethod
     def reset_instance(cls) -> None:

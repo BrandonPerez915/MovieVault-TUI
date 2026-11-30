@@ -10,11 +10,16 @@ Orchestrates the main application screens:
 """
 
 from pathlib import Path
+import threading
 
 from textual.app import App
 from textual.binding import Binding
 
+from databases import is_mongodb_reachable
+from databases.cassandra import CassandraConnection
+from databases.dgraph import DgraphConnection
 from databases.mongodb import MongoConnection
+from services.logger import log_info
 from services.user.AuthService import AuthService
 from services.movies.CatalogService import CatalogService
 from services.movies.PosterService import PosterService
@@ -40,22 +45,43 @@ class MovieVaultApp(App):
     }
 
     def on_mount(self) -> None:
+        log_info("MovieVault TUI started")
         settings = SettingsService()
         if settings.theme in self.available_themes:
             self.theme = settings.theme
         PosterService().set_enabled(settings.posters_enabled)
 
-        try:
-            mongo = MongoConnection()
-            if mongo.initialized and mongo.database is not None:
-                CatalogService().ensure_indexes(mongo.database)
-        except Exception:
-            pass
+        mongo_ok = is_mongodb_reachable()
+        # Attempt Cassandra and Dgraph connections once at startup in the background
+        threading.Thread(
+            target=self._init_secondary_databases,
+            name="db-startup-init",
+            daemon=True,
+        ).start()
+        if mongo_ok:
+            try:
+                mongo = MongoConnection()
+                if mongo.initialized and mongo.database is not None:
+                    CatalogService().ensure_indexes(mongo.database)
+            except Exception:
+                pass
 
-        if settings.remember_session and settings.last_username:
-            ok, session, _ = AuthService().quick_switch_user(settings.last_username)
-            if ok and session is not None:
-                self.push_screen("admin" if session.is_admin else "home")
-                return
+            if settings.remember_session and settings.last_username:
+                try:
+                    ok, session, _ = AuthService().quick_switch_user(settings.last_username)
+                    if ok and session is not None:
+                        self.push_screen("admin" if session.is_admin else "home")
+                        return
+                except Exception:
+                    pass
 
         self.push_screen("auth")
+
+    @staticmethod
+    def _init_secondary_databases() -> None:
+        """Attempts one-time startup connections for Cassandra and Dgraph."""
+        for conn_cls in (CassandraConnection, DgraphConnection):
+            try:
+                conn_cls()
+            except Exception:
+                pass

@@ -3,6 +3,7 @@ Apache Cassandra connection module for MovieVault implementing the Singleton pat
 Ensures a single shared instance of Cluster and Session throughout the
 application lifecycle, managing connection pooling and CQL execution.
 """
+import socket
 from typing import Optional, List
 from cassandra.cluster import Cluster, Session
 
@@ -12,6 +13,7 @@ from config import (
     CASSANDRA_KEYSPACE,
 )
 from databases.connection import BaseConnection
+from services.logger import log_info, log_warning
 
 
 class CassandraConnection(BaseConnection):
@@ -27,41 +29,57 @@ class CassandraConnection(BaseConnection):
         keyspace: Optional[str] = None,
         nodes: Optional[List[str]] = None,
     ) -> None:
-        if getattr(self, "_initialized", False):
+        if getattr(self, "_attempted", False):
             return
 
         lock = self._locks.get(self.__class__, self._creation_lock)
         with lock:
-            if getattr(self, "_initialized", False):
+            if getattr(self, "_attempted", False):
                 return
+            self._cluster: Optional[Cluster] = None
+            self._session: Optional[Session] = None
+            if hosts:
+                endpoint = hosts
+                resolved_nodes = nodes or [host.strip() for host in hosts.split(",") if host.strip()]
+            elif nodes:
+                endpoint = ",".join(nodes)
+                resolved_nodes = nodes
+            else:
+                endpoint = CASSANDRA_HOST
+                resolved_nodes = [CASSANDRA_HOST]
+
+            self._nodes: List[str] = resolved_nodes
+            self._port: int = port or CASSANDRA_PORT
+            self._keyspace: str = keyspace or CASSANDRA_KEYSPACE
+
             try:
-                if hosts:
-                    endpoint = hosts
-                    nodes = nodes or [host.strip() for host in hosts.split(",") if host.strip()]
-                elif nodes:
-                    endpoint = ",".join(nodes)
-                    nodes = nodes
-                else:
-                    endpoint = CASSANDRA_HOST
-                    nodes = [CASSANDRA_HOST]
-
                 super().__init__(endpoint)
-                self._nodes: List[str] = nodes
-                self._port: int = port or CASSANDRA_PORT
-                self._keyspace: str = keyspace or CASSANDRA_KEYSPACE
+                # Fast TCP reachability probe before creating Cluster
+                with socket.create_connection((self._nodes[0], self._port), timeout=1.0):
+                    pass
 
-                self._cluster: Cluster = Cluster(
+                self._cluster = Cluster(
                     contact_points=self._nodes,
                     port=self._port,
-                    connect_timeout=10,
+                    connect_timeout=5,
                 )
                 # Connect session without keyspace first (so keyspace can be created if needed)
-                self._session: Session = self._cluster.connect()
+                self._session = self._cluster.connect()
                 self._initialized = True
-            except Exception:
-                self._instances.pop(self.__class__, None)
+                self._attempted = True
+                log_info(f"Cassandra Connected on {self.endpoint}:{self._port} (keyspace={self._keyspace})")
+            except Exception as exc:
+                if self._cluster is not None:
+                    try:
+                        self._cluster.shutdown()
+                    except Exception:
+                        pass
+                self._cluster = None
+                self._session = None
                 self._initialized = False
-                raise ConnectionError(f"Failed to connect to Cassandra at {self.endpoint}. Please check that the Cassandra server is running and accessible.")
+                self._attempted = True
+                log_warning(f"Cassandra Connection failed on {self.endpoint}:{self._port}: {exc}")
+                raise ConnectionError(f"Failed to connect to Cassandra at {self.endpoint}:{self._port}. Please check that the Cassandra server is running and accessible.")
 
     @classmethod
     def instance(

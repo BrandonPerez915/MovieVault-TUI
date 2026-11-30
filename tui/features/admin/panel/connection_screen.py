@@ -150,18 +150,16 @@ class AdminConnectionScreen(Screen[None]):
 
     def _gather_connection_info(self) -> Dict[str, Any]:
         if self._service == "mongodb":
-            tcp_ok, tcp_ms, tcp_msg = self._probe_tcp(MONGO_HOST, MONGO_PORT)
             connected = False
             version = "—"
-            if tcp_ok:
-                try:
-                    mongo = MongoConnection()
-                    if mongo.initialized and mongo.client is not None:
-                        mongo.client.admin.command("ping")
-                        version = str(mongo.client.server_info().get("version") or "—")
-                        connected = True
-                except Exception:
-                    connected = False
+            try:
+                mongo = MongoConnection()
+                if mongo.initialized and mongo.client is not None:
+                    mongo.client.admin.command("ping")
+                    version = str(mongo.client.server_info().get("version") or "—")
+                    connected = True
+            except Exception:
+                connected = False
             return {
                 "status": "CONNECTED" if connected else "OFFLINE",
                 "ok": connected,
@@ -174,18 +172,16 @@ class AdminConnectionScreen(Screen[None]):
             }
 
         if self._service == "cassandra":
-            tcp_ok, tcp_ms, tcp_msg = self._probe_tcp(CASSANDRA_HOST, CASSANDRA_PORT)
             connected = False
             version = "—"
-            if tcp_ok:
-                try:
-                    cass = CassandraConnection()
-                    if cass.initialized and cass.session is not None:
-                        row = cass.session.execute("SELECT release_version FROM system.local").one()
-                        version = str(getattr(row, "release_version", "—")) if row else "—"
-                        connected = True
-                except Exception:
-                    connected = False
+            try:
+                cass = CassandraConnection()
+                if cass.initialized and cass.session is not None:
+                    row = cass.session.execute("SELECT release_version FROM system.local").one()
+                    version = str(getattr(row, "release_version", "—")) if row else "—"
+                    connected = True
+            except Exception:
+                connected = False
             return {
                 "status": "CONNECTED" if connected else "OFFLINE",
                 "ok": connected,
@@ -197,18 +193,16 @@ class AdminConnectionScreen(Screen[None]):
             }
 
         if self._service == "dgraph":
-            tcp_ok, tcp_ms, tcp_msg = self._probe_tcp(DGRAPH_HOST, DGRAPH_PORT)
             connected = False
             version = "—"
-            if tcp_ok:
-                try:
-                    dg = DgraphConnection()
-                    if dg.initialized and dg.client is not None:
-                        ver = dg.client.check_version()
-                        version = str(getattr(ver, "tag", ver) or "—")
-                        connected = True
-                except Exception:
-                    connected = False
+            try:
+                dg = DgraphConnection()
+                if dg.initialized and dg.client is not None:
+                    ver = dg.client.check_version()
+                    version = str(getattr(ver, "tag", ver) or "—")
+                    connected = True
+            except Exception:
+                connected = False
             return {
                 "status": "CONNECTED" if connected else "OFFLINE",
                 "ok": connected,
@@ -255,19 +249,22 @@ class AdminConnectionScreen(Screen[None]):
         try:
             if self._service == "mongodb":
                 mongo = MongoConnection()
+                if not mongo.initialized or mongo.client is None:
+                    raise ConnectionError("MongoDB is offline. Press Reconnect to retry.")
                 res = mongo.client.admin.command("ping")
                 ok = bool(res.get("ok"))
                 detail = f"MongoDB admin.command('ping') -> {res}"
             elif self._service == "cassandra":
                 cass = CassandraConnection()
+                if not cass.initialized or cass.session is None:
+                    raise ConnectionError("Cassandra is offline. Press Reconnect to retry.")
                 row = cass.session.execute("SELECT release_version FROM system.local").one()
                 ok = row is not None
                 detail = f"Cassandra system.local -> release_version={getattr(row, 'release_version', '—')}"
             elif self._service == "dgraph":
-                tcp_ok, _, tcp_msg = self._probe_tcp(DGRAPH_HOST, DGRAPH_PORT)
-                if not tcp_ok:
-                    raise ConnectionError(f"TCP {DGRAPH_HOST}:{DGRAPH_PORT} unreachable: {tcp_msg}")
                 dg = DgraphConnection()
+                if not dg.initialized or dg.client is None:
+                    raise ConnectionError("Dgraph is offline. Press Reconnect to retry.")
                 ver = dg.client.check_version()
                 ok = True
                 detail = f"Dgraph check_version() -> {getattr(ver, 'tag', ver)}"
@@ -294,6 +291,8 @@ class AdminConnectionScreen(Screen[None]):
         try:
             if self._service == "mongodb":
                 mongo = MongoConnection()
+                if not mongo.initialized or mongo.database is None:
+                    raise ConnectionError("MongoDB is offline. Press Reconnect to retry.")
                 db = mongo.database
                 stats = db.command("dbStats")
                 lines.append(
@@ -316,6 +315,8 @@ class AdminConnectionScreen(Screen[None]):
 
             elif self._service == "cassandra":
                 cass = CassandraConnection()
+                if not cass.initialized or cass.session is None:
+                    raise ConnectionError("Cassandra is offline. Press Reconnect to retry.")
                 local = cass.session.execute(
                     "SELECT cluster_name, data_center, rack, release_version, cql_version FROM system.local"
                 ).one()
@@ -368,13 +369,12 @@ class AdminConnectionScreen(Screen[None]):
                         lines.append(f"        indexes: {', '.join(t_idxs)}")
 
             elif self._service == "dgraph":
-                tcp_ok, tcp_ms, tcp_msg = self._probe_tcp(DGRAPH_HOST, DGRAPH_PORT)
-                if not tcp_ok:
-                    raise ConnectionError(f"TCP {DGRAPH_HOST}:{DGRAPH_PORT} unreachable ({tcp_ms:.1f} ms): {tcp_msg}")
                 dg = DgraphConnection()
+                if not dg.initialized or dg.client is None:
+                    raise ConnectionError("Dgraph is offline. Press Reconnect to retry.")
                 ver = dg.client.check_version()
                 lines.append(
-                    f"[bold #d2a8ff]Dgraph Server[/]: version={getattr(ver, 'tag', ver)} (TCP {tcp_ms:.1f} ms)"
+                    f"[bold #d2a8ff]Dgraph Server[/]: version={getattr(ver, 'tag', ver)}"
                 )
                 txn = dg.client.txn(read_only=True)
                 try:
@@ -429,16 +429,13 @@ class AdminConnectionScreen(Screen[None]):
         worker = get_current_worker()
         try:
             if self._service == "mongodb":
-                MongoConnection._instances.pop(MongoConnection, None)
-                MongoConnection()
+                MongoConnection.reconnect()
                 msg = "[bold #3fb950]✔ Reconnected to MongoDB[/]"
             elif self._service == "cassandra":
-                CassandraConnection._instances.pop(CassandraConnection, None)
-                CassandraConnection()
+                CassandraConnection.reconnect()
                 msg = "[bold #58a6ff]✔ Reconnected to Cassandra[/]"
             elif self._service == "dgraph":
-                DgraphConnection._instances.pop(DgraphConnection, None)
-                DgraphConnection()
+                DgraphConnection.reconnect()
                 msg = "[bold #d2a8ff]✔ Reconnected to Dgraph[/]"
             else:
                 ok = TMDBService().is_configured

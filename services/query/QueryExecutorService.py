@@ -11,6 +11,7 @@ from databases import CassandraConnection, DgraphConnection, MongoConnection
 from databases.cassandra.queries import ActivityRepository
 from databases.dgraph.queries import RecommendationsRepository
 from databases.mongodb.queries import MongoQueryResult, MoviesRepository
+from services.logger import log_error, log_info
 from services.user.AuthService import AuthService
 from services.user.SettingsService import SettingsService
 from services.query.QueryCatalogService import (
@@ -71,7 +72,7 @@ def _execute_social_query(query_id: str, params: Dict[str, str], t0: float) -> Q
     db = None
     try:
         hub = UnifiedDatabaseConnection.get_instance()
-        if hub and getattr(hub, "status", {}).get("mongodb") == "INITIALIZED":
+        if hub:
             db = hub.mongodb
     except Exception:
         pass
@@ -250,7 +251,7 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
         db = None
         try:
             hub = UnifiedDatabaseConnection.get_instance()
-            if hub and getattr(hub, "status", {}).get("mongodb") == "INITIALIZED":
+            if hub:
                 db = hub.mongodb
         except Exception:
             pass
@@ -462,7 +463,7 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
         session = None
         try:
             hub = UnifiedDatabaseConnection.get_instance()
-            if hub and getattr(hub, "status", {}).get("cassandra") == "INITIALIZED":
+            if hub:
                 session = hub.cassandra
         except Exception:
             pass
@@ -575,7 +576,7 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
         client = None
         try:
             hub = UnifiedDatabaseConnection.get_instance()
-            if hub and getattr(hub, "status", {}).get("dgraph") == "INITIALIZED":
+            if hub:
                 client = hub.dgraph
         except Exception:
             pass
@@ -690,6 +691,11 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
     else:
         data_source = "dgraph"
 
+    log_info(
+        f"Query [{spec.database}] {spec.id} -> {len(rows)} rows "
+        f"(total={total_count}, {elapsed_ms:.2f} ms, source={data_source})"
+    )
+
     return QueryResult(
         query_id=spec.id,
         title=spec.title,
@@ -761,6 +767,7 @@ def execute_raw_query(engine: str, query_text: str) -> Dict[str, Any]:
                 if "_id" in d:
                     d["_id"] = str(d["_id"])
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+            log_info(f"Ad-hoc [MongoDB] {col_name} -> {len(docs)} rows ({elapsed_ms:.2f} ms)")
             return {
                 "ok": True,
                 "error": "",
@@ -784,6 +791,7 @@ def execute_raw_query(engine: str, query_text: str) -> Dict[str, Any]:
             rs = session.execute(clean_query)
             docs = [dict(row._asdict()) if hasattr(row, "_asdict") else {"value": str(row)} for row in rs]
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+            log_info(f"Ad-hoc [Cassandra] -> {len(docs)} rows ({elapsed_ms:.2f} ms)")
             return {
                 "ok": True,
                 "error": "",
@@ -812,10 +820,12 @@ def execute_raw_query(engine: str, query_text: str) -> Dict[str, Any]:
                 txn.discard()
 
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+            out_rows = [data] if isinstance(data, dict) else data
+            log_info(f"Ad-hoc [Dgraph] -> {len(out_rows)} rows ({elapsed_ms:.2f} ms)")
             return {
                 "ok": True,
                 "error": "",
-                "rows": [data] if isinstance(data, dict) else data,
+                "rows": out_rows,
                 "execution_ms": elapsed_ms,
             }
 
@@ -827,6 +837,7 @@ def execute_raw_query(engine: str, query_text: str) -> Dict[str, Any]:
         }
     except Exception as exc:
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        log_error(f"Ad-hoc [{engine}] failed ({elapsed_ms:.2f} ms): {exc}")
         return {
             "ok": False,
             "error": str(exc),

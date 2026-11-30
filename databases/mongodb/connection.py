@@ -3,11 +3,14 @@ MongoDB connection module for MovieVault implementing the Singleton pattern.
 Ensures a single shared instance of MongoClient and Database throughout the
 application lifecycle, optimizing connection pool usage and system resources.
 """
+import socket
+from typing import Optional
 from pymongo import MongoClient
 from pymongo.database import Database
 
-from config import MONGO_URL, MONGO_DATABASE_NAME
+from config import MONGO_DATABASE_NAME, MONGO_HOST, MONGO_PORT, MONGO_URL
 from databases.connection import BaseConnection
+from services.logger import log_info, log_warning
 
 
 class MongoConnection(BaseConnection):
@@ -21,28 +24,44 @@ class MongoConnection(BaseConnection):
         endpoint: str = MONGO_URL,
         database_name: str = MONGO_DATABASE_NAME,
     ) -> None:
-        if self.initialized:
+        if getattr(self, "_attempted", False):
             return
 
         lock = self._locks.get(self.__class__, self._creation_lock)
         with lock:
-            if self.initialized:
+            if getattr(self, "_attempted", False):
                 return
+            self._client: Optional[MongoClient] = None
+            self._database: Optional[Database] = None
+            self._database_name: str = database_name
             try:
                 super().__init__(endpoint)
-                self._database_name = database_name
-                self._client: MongoClient = MongoClient(
+                # Fast TCP reachability probe before creating MongoClient
+                with socket.create_connection((MONGO_HOST, MONGO_PORT), timeout=1.0):
+                    pass
+                self._client = MongoClient(
                     self.endpoint,
                     serverSelectionTimeoutMS=800,
                     connectTimeoutMS=800,
                     maxPoolSize=50,
                     minPoolSize=10,
                 )
-                self._database: Database = self._client[self._database_name]
+                self._client.admin.command("ping")
+                self._database = self._client[self._database_name]
                 self._initialized = True
-            except Exception:
-                self._instances.pop(self.__class__, None)
+                self._attempted = True
+                log_info(f"MongoDB Connected on {MONGO_HOST}:{MONGO_PORT} (db={self._database_name})")
+            except Exception as exc:
+                if self._client is not None:
+                    try:
+                        self._client.close()
+                    except Exception:
+                        pass
+                self._client = None
+                self._database = None
                 self._initialized = False
+                self._attempted = True
+                log_warning(f"MongoDB Connection failed on {MONGO_HOST}:{MONGO_PORT}: {exc}")
                 raise ConnectionError(f"Failed to connect to MongoDB at {self.endpoint}. Please check that the MongoDB server is running and accessible.")
 
     @classmethod
