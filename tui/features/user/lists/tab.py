@@ -50,6 +50,29 @@ class HomeListsMixin(Screen):
                                 variant="default",
                                 classes="btn-guest-home",
                             )
+
+                with Vertical(id="lists-empty-box", classes="guest-gate-box"):
+                    with Vertical(classes="guest-gate-card"):
+                        yield Static(
+                            "[bold #58a6ff]You don't have any lists yet[/]",
+                            classes="guest-gate-title",
+                        )
+                        yield Static(
+                            "[dim]Create your first personal movie list to organize and curate your favorite films.[/]",
+                            classes="guest-gate-subtitle",
+                        )
+                        with Horizontal(classes="guest-gate-actions"):
+                            yield Button(
+                                "＋ Create List",
+                                variant="success",
+                                id="btn-lists-empty-create",
+                            )
+                            yield Button(
+                                "Back to Home",
+                                variant="default",
+                                classes="btn-guest-home",
+                            )
+
                 yield StateMessage(id="lists-state-msg")
 
                 with Horizontal(id="lists-workspace"):
@@ -80,16 +103,19 @@ class HomeListsMixin(Screen):
         session = AuthService().current_session
         state = self.query_one("#lists-state-msg", StateMessage)
         guest_box = self.query_one("#lists-guest-box", Vertical)
+        empty_box = self.query_one("#lists-empty-box", Vertical)
         workspace = self.query_one("#lists-workspace", Horizontal)
         if session is None:
             self._user_lists = []
             state.clear_state()
             workspace.display = False
+            empty_box.display = False
             guest_box.display = True
             return
 
         guest_box.display = False
-        workspace.display = True
+        empty_box.display = False
+        workspace.display = False
         state.show_loading(f"Loading lists for @{session.username}...")
         self._fetch_my_lists_worker(session.username)
 
@@ -103,18 +129,20 @@ class HomeListsMixin(Screen):
     def _render_my_lists(self, lists: List[UserListSummary]) -> None:
         self._user_lists = lists
         state = self.query_one("#lists-state-msg", StateMessage)
+        empty_box = self.query_one("#lists-empty-box", Vertical)
+        workspace = self.query_one("#lists-workspace", Horizontal)
         lv = self.query_one("#my-lists-listview", ListView)
         lv.clear()
 
         if not lists:
             self._selected_list_name = ""
-            state.show_empty(
-                "You do not have any personal lists yet.",
-                "Click '＋ New List' or press Ctrl+B to add a movie to a new list.",
-            )
-            self._render_selected_list_detail(None)
+            state.clear_state()
+            workspace.display = False
+            empty_box.display = True
             return
 
+        empty_box.display = False
+        workspace.display = True
         state.clear_state()
         for lst in lists:
             lv.append(
@@ -166,6 +194,10 @@ class HomeListsMixin(Screen):
         self._selected_list_name = name
         matched = next((l for l in self._user_lists if l.name == name), None)
         self._render_selected_list_detail(matched)
+
+    @on(Button.Pressed, "#btn-lists-empty-create")
+    def _on_lists_empty_create(self) -> None:
+        self._on_lists_create()
 
     @on(Button.Pressed, "#btn-lists-create")
     def _on_lists_create(self) -> None:

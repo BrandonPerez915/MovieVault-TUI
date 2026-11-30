@@ -148,16 +148,19 @@ class SearchResultsScreen(Screen):
             page_size=page_size,
         )
         if error_msg:
+            grid.display = False
             banner.update("")
             state.show_error(error_msg)
             return
         if not summaries:
+            grid.display = False
             banner.update("")
             state.show_empty(
                 "No matching movies found on TMDB.",
                 "Try a different title or check your spelling.",
             )
             return
+        grid.display = True
         state.clear_state()
         banner.update(
             f"[bold #79c0ff]TMDB Direct Search[/] — {total_results:,} total match(es)"
@@ -195,6 +198,7 @@ class SearchResultsScreen(Screen):
         )
 
         if not summaries:
+            grid.display = False
             banner.update("")
             query_desc = ", ".join(
                 f"{k}='{v}'" for k, v in self._params.items() if k != "page" and v
@@ -206,6 +210,7 @@ class SearchResultsScreen(Screen):
             )
             return
 
+        grid.display = True
         state.clear_state()
         if result.data_source == "tmdb_cached":
             show_success_toast(

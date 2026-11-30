@@ -63,28 +63,29 @@ class HomeFeedMixin(Screen):
                     ("liked", "LIKES"),
                     ("rated", "RATES"),
                 ):
-                    yield Static(
-                        sec_title,
-                        id=f"feed-heading-{sec_key}",
-                        classes="panel-heading feed-section-heading",
-                    )
-                    with Horizontal(classes="carousel-row feed-carousel-row"):
-                        yield Button(
-                            "<",
-                            id=f"btn-feed-prev-{sec_key}",
-                            name=sec_key,
-                            classes="carousel-nav-btn feed-carousel-nav-btn btn-feed-sec-prev",
+                    with Vertical(id=f"feed-sec-{sec_key}", classes="feed-section-block"):
+                        yield Static(
+                            sec_title,
+                            id=f"feed-heading-{sec_key}",
+                            classes="panel-heading feed-section-heading",
                         )
-                        yield Horizontal(
-                            id=f"feed-bar-{sec_key}",
-                            classes="chips-bar feed-chips-bar",
-                        )
-                        yield Button(
-                            ">",
-                            id=f"btn-feed-next-{sec_key}",
-                            name=sec_key,
-                            classes="carousel-nav-btn feed-carousel-nav-btn btn-feed-sec-next",
-                        )
+                        with Horizontal(classes="carousel-row feed-carousel-row"):
+                            yield Button(
+                                "<",
+                                id=f"btn-feed-prev-{sec_key}",
+                                name=sec_key,
+                                classes="carousel-nav-btn feed-carousel-nav-btn btn-feed-sec-prev",
+                            )
+                            yield Horizontal(
+                                id=f"feed-bar-{sec_key}",
+                                classes="chips-bar feed-chips-bar",
+                            )
+                            yield Button(
+                                ">",
+                                id=f"btn-feed-next-{sec_key}",
+                                name=sec_key,
+                                classes="carousel-nav-btn feed-carousel-nav-btn btn-feed-sec-next",
+                            )
 
 
     def _calc_feed_cards_per_row(self) -> int:
@@ -185,16 +186,19 @@ class HomeFeedMixin(Screen):
             f"{title_markup}  [dim]({count_suffix})[/]"
         )
 
+        sec_box = self.query_one(f"#feed-sec-{sec_key}", Vertical)
         bar = self.query_one(f"#feed-bar-{sec_key}", Horizontal)
         prev_btn = self.query_one(f"#btn-feed-prev-{sec_key}", Button)
         next_btn = self.query_one(f"#btn-feed-next-{sec_key}", Button)
 
         if not items:
             bar.remove_children()
-            bar.mount(Static(f"[dim]{empty_msg}[/]", classes="empty-inline-msg"))
             prev_btn.display = False
             next_btn.display = False
+            sec_box.display = False
             return
+
+        sec_box.display = True
 
         max_offset = max(0, len(items) - per_row)
         offset = max(0, min(offset, max_offset))

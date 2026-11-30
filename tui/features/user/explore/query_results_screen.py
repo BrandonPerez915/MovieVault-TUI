@@ -319,11 +319,13 @@ class QueryResultsScreen(Screen):
             table.add_column(get_column_label(col))
 
         if not result.rows:
+            table.display = False
             pag_bar.display = False
             banner.update("")
             state.show_empty(self._empty_title, self._empty_hint)
             return
 
+        table.display = True
         state.clear_state()
         page_size = 12
         total = len(result.rows)

@@ -61,6 +61,7 @@ class MovieGrid(Vertical):
             yield Button("Next ▶", id="btn-next-page", classes="page-btn")
 
     def on_mount(self) -> None:
+        self.query_one(".pagination-bar", Horizontal).display = False
         self._update_responsive_columns()
 
     def on_resize(self, event: Resize) -> None:
@@ -99,6 +100,8 @@ class MovieGrid(Vertical):
             grid.mount(MovieCard(m, removable=self._removable))
 
         total_pages = max(1, math.ceil(self._total / self._page_size))
+        pag_bar = self.query_one(".pagination-bar", Horizontal)
+        pag_bar.display = total_pages > 1
         info = self.query_one(".page-info", Static)
         info.update(
             f"[bold #79c0ff]Page {self._page} of {total_pages}[/]  [dim]({self._total} movies)[/]"

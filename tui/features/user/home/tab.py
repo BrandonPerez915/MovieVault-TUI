@@ -11,6 +11,8 @@ from textual.screen import Screen
 from textual.widgets import Button, Input, Static, TabPane
 from textual.worker import get_current_worker
 
+from config import MONGO_HOST, MONGO_PORT
+from databases import is_mongodb_reachable
 from databases.mongodb import MongoConnection
 from services.user.AuthService import AuthService
 from services.movies.CatalogService import CatalogService, MovieSummary
@@ -19,7 +21,7 @@ from tui.features.user.feed.modals import HomeFiltersModal
 from tui.features.user.constants import HOME_ASCII_BANNER
 from tui.features.user.movies.movie_detail_screen import MovieDetailScreen
 from tui.features.user.home.search_results_screen import SearchResultsScreen
-from tui.shared.widgets.toast import show_success_toast
+from tui.shared.widgets.toast import show_error_toast, show_success_toast
 from tui.shared.widgets.movie_card import MovieCard
 from tui.shared.widgets.person_card import populate_carousel_bar
 from tui.shared.widgets.state_message import StateMessage
@@ -30,6 +32,24 @@ class HomeCatalogMixin(Screen):
 
     def _compose_home_tab(self) -> ComposeResult:
         with TabPane("Home", id="tab-home"):
+            with Vertical(id="home-mongo-offline-box", classes="guest-gate-box"):
+                with Vertical(classes="guest-gate-card"):
+                    yield Static(
+                        "[bold #f85149]MongoDB is not reachable[/]",
+                        classes="guest-gate-title",
+                    )
+                    yield Static(
+                        f"[dim]Could not connect to MongoDB at {MONGO_HOST}:{MONGO_PORT}. "
+                        "Make sure the MongoDB Docker container is running and try reconnecting.[/]",
+                        classes="guest-gate-subtitle",
+                    )
+                    with Horizontal(classes="guest-gate-actions"):
+                        yield Button(
+                            "Reconnect",
+                            variant="primary",
+                            id="btn-home-mongo-reconnect",
+                        )
+
             with VerticalScroll(id="home-netflix-scroll", classes="detail-page-scroll"):
                 with Vertical(id="home-hero-header"):
                     yield Static(HOME_ASCII_BANNER, id="home-ascii-banner")
@@ -52,20 +72,23 @@ class HomeCatalogMixin(Screen):
 
                 yield StateMessage(id="home-state-msg")
 
-                yield Static(
-                    "FOR YOU — RECOMMENDED MOVIES:",
-                    classes="panel-heading",
-                )
-                with Horizontal(classes="carousel-row"):
-                    yield Button("<", id="btn-foryou-prev", classes="carousel-nav-btn")
-                    yield Horizontal(id="home-foryou-bar", classes="chips-bar")
-                    yield Button(">", id="btn-foryou-next", classes="carousel-nav-btn")
+                with Vertical(id="home-foryou-section"):
+                    yield Static(
+                        "FOR YOU — RECOMMENDED MOVIES:",
+                        classes="panel-heading",
+                    )
+                    with Horizontal(classes="carousel-row"):
+                        yield Button("<", id="btn-foryou-prev", classes="carousel-nav-btn")
+                        yield Horizontal(id="home-foryou-bar", classes="chips-bar")
+                        yield Button(">", id="btn-foryou-next", classes="carousel-nav-btn")
 
                 yield Vertical(id="home-genres-container")
 
 
     def _load_popular_page(self, page: int = 1) -> None:
         self._popular_page = max(1, page)
+        self.query_one("#home-mongo-offline-box", Vertical).display = False
+        self.query_one("#home-netflix-scroll", VerticalScroll).display = True
         state = self.query_one("#home-state-msg", StateMessage)
         state.show_loading("Loading movies by genre from catalog...")
         self._fetch_popular_worker(self._popular_page)
@@ -73,11 +96,19 @@ class HomeCatalogMixin(Screen):
     @work(thread=True, exclusive=True, group="home-popular")
     def _fetch_popular_worker(self, page: int) -> None:
         worker = get_current_worker()
-        try:
-            mongo = MongoConnection()
-            db = mongo.database if mongo.initialized else None
-        except Exception:
-            db = None
+        mongo_ok = is_mongodb_reachable()
+        db = None
+        if mongo_ok:
+            try:
+                mongo = MongoConnection()
+                db = mongo.database if mongo.initialized else None
+            except Exception:
+                db = None
+                mongo_ok = False
+        if not mongo_ok or db is None:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._render_home_mongo_offline)
+            return
         sections, total = CatalogService().get_movies_by_genres(
             db,
             per_genre_limit=16,
@@ -86,11 +117,45 @@ class HomeCatalogMixin(Screen):
         if not worker.is_cancelled:
             self.app.call_from_thread(self._render_popular, sections, total)
 
+    def _render_home_mongo_offline(self) -> None:
+        self.query_one("#home-state-msg", StateMessage).clear_state()
+        self.query_one("#home-netflix-scroll", VerticalScroll).display = False
+        self.query_one("#home-mongo-offline-box", Vertical).display = True
+        self.query_one("#btn-home-mongo-reconnect", Button).disabled = False
+
+    @on(Button.Pressed, "#btn-home-mongo-reconnect")
+    def _on_home_mongo_reconnect(self) -> None:
+        self.query_one("#btn-home-mongo-reconnect", Button).disabled = True
+        self._retry_home_mongo_worker()
+
+    @work(thread=True, exclusive=True, group="home-mongo-retry")
+    def _retry_home_mongo_worker(self) -> None:
+        worker = get_current_worker()
+        ok = is_mongodb_reachable(reset=True)
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._after_home_mongo_retry, ok)
+
+    def _after_home_mongo_retry(self, ok: bool) -> None:
+        self.query_one("#btn-home-mongo-reconnect", Button).disabled = False
+        if ok:
+            show_success_toast(self.app, "Connected to MongoDB!")
+            self._load_popular_page(1)
+            self._load_feed()
+            self._load_my_lists()
+            self._refresh_my_profile()
+        else:
+            show_error_toast(
+                self.app,
+                f"MongoDB is still unreachable at {MONGO_HOST}:{MONGO_PORT}.",
+            )
+
     def _render_popular(
         self,
         sections: List[Tuple[str, List[MovieSummary]]],
         total: int,
     ) -> None:
+        self.query_one("#home-mongo-offline-box", Vertical).display = False
+        self.query_one("#home-netflix-scroll", VerticalScroll).display = True
         state = self.query_one("#home-state-msg", StateMessage)
         self._genre_sections = sections
         self._cards_per_row = self._calc_cards_per_row()
@@ -99,13 +164,16 @@ class HomeCatalogMixin(Screen):
         container = self.query_one("#home-genres-container", Vertical)
         container.remove_children()
 
+        foryou_sec = self.query_one("#home-foryou-section", Vertical)
         if not sections or total == 0:
+            foryou_sec.display = False
             state.show_empty(
                 "Your local catalog does not have saved movies yet.",
                 "Search for movies by title or genre to add them to your catalog.",
             )
             return
 
+        foryou_sec.display = True
         state.clear_state()
         for index, (genre_name, movies) in enumerate(sections):
             self._genre_offsets.setdefault(genre_name, 0)
