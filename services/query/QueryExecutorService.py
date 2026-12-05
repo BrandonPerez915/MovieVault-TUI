@@ -93,9 +93,10 @@ def _execute_social_query(query_id: str, params: Dict[str, str], t0: float) -> Q
             explanation="Social discovery query against MongoDB.",
             columns=[],
             rows=[],
+            raw_query="",
+            query_language="json",
             execution_ms=elapsed,
-            is_live=False,
-            error="MongoDB is not connected.",
+            data_source="offline",
         )
 
     rows: List[Dict[str, Any]] = []
@@ -422,36 +423,25 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
             )
 
         elif query_id == "mongo_req_7":
+            from databases.mongodb.queries import build_actor_impact_pipeline
+
+            actor_val = (params.get("actor_name") or "").strip()
             m_res = movies_repo.actor_impact_analysis(
-                actor_name=params.get("actor_name", ""),
+                actor_name=actor_val,
                 database=db,
             )
-            raw_query = json.dumps(
-                {
-                    "repository": "MoviesRepository.actor_impact_analysis",
-                    "collections": ["movies", "actors"],
-                    "index": "idx_actors_name / idx_movies_cast_impact",
-                    "params": {"actor_name": params.get("actor_name", "")},
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
+            pipe_7 = build_actor_impact_pipeline(actor_val or "Leonardo DiCaprio")
+            raw_query = f"db.movies.aggregate(\n{json.dumps(pipe_7, indent=2, ensure_ascii=False)}\n)"
 
         elif query_id == "mongo_req_8":
+            from databases.mongodb.queries import build_user_wrapped_pipeline
+
             m_res = movies_repo.user_wrapped_statistics(
                 username=effective_username,
                 database=db,
             )
-            raw_query = json.dumps(
-                {
-                    "repository": "MoviesRepository.user_wrapped_statistics",
-                    "collections": ["reviews", "movies", "users"],
-                    "index": "idx_reviews_owner_created_at / idx_users_username_unique",
-                    "params": {"username": effective_username},
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
+            pipe_8 = build_user_wrapped_pipeline(effective_username)
+            raw_query = f"db.reviews.aggregate(\n{json.dumps(pipe_8, indent=2, ensure_ascii=False)}\n)"
 
         if m_res is not None:
             rows = m_res.rows
@@ -474,22 +464,50 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
             except Exception:
                 session = None
 
+        mongo_db = None
+        try:
+            hub = UnifiedDatabaseConnection.get_instance()
+            if hub:
+                mongo_db = hub.mongodb
+        except Exception:
+            pass
+        if mongo_db is None:
+            try:
+                mongo = MongoConnection()
+                mongo_db = mongo.database if mongo.initialized else None
+            except Exception:
+                mongo_db = None
+
         is_live = session is not None
         query_language = "sql"
         start_date = params.get("start_date", "").strip() or None
         end_date = params.get("end_date", "").strip() or None
-        activity_repo = ActivityRepository(session=session)
+        activity_repo = ActivityRepository(session=session, mongo=mongo_db)
 
         if query_id == "cassandra_req_1":
-            rows = activity_repo.watch_history(
-                username=effective_username,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            raw_query = (
-                f"-- ActivityRepository.watch_history\n"
-                f"-- username={effective_username!r}, start_date={start_date!r}, end_date={end_date!r}"
-            )
+            genre_filter = (params.get("genre") or "").strip()
+            if genre_filter:
+                rows = activity_repo.watch_history_by_genre(
+                    username=effective_username,
+                    genre=genre_filter,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                raw_query = (
+                    f"-- ActivityRepository.watch_history_by_genre\n"
+                    f"-- username={effective_username!r}, genre={genre_filter!r}, "
+                    f"start_date={start_date!r}, end_date={end_date!r}"
+                )
+            else:
+                rows = activity_repo.watch_history(
+                    username=effective_username,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                raw_query = (
+                    f"-- ActivityRepository.watch_history\n"
+                    f"-- username={effective_username!r}, start_date={start_date!r}, end_date={end_date!r}"
+                )
 
         elif query_id == "cassandra_req_2":
             rows = activity_repo.watch_history_by_genre(
@@ -505,15 +523,33 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
             )
 
         elif query_id == "cassandra_req_3":
-            rows = activity_repo.reviews_history(
-                username=effective_username,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            raw_query = (
-                f"-- ActivityRepository.reviews_history\n"
-                f"-- username={effective_username!r}, start_date={start_date!r}, end_date={end_date!r}"
-            )
+            raw_min = (params.get("min_rating") or "").strip()
+            raw_max = (params.get("max_rating") or "").strip()
+            if raw_min or raw_max:
+                min_r = _parse_float(raw_min, 0.0)
+                max_r = _parse_float(raw_max, 5.0)
+                rows = activity_repo.reviews_history_by_rating(
+                    username=effective_username,
+                    min_rating=min_r,
+                    max_rating=max_r,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                raw_query = (
+                    f"-- ActivityRepository.reviews_history_by_rating\n"
+                    f"-- username={effective_username!r}, min_rating={min_r}, "
+                    f"max_rating={max_r}, start_date={start_date!r}, end_date={end_date!r}"
+                )
+            else:
+                rows = activity_repo.reviews_history(
+                    username=effective_username,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                raw_query = (
+                    f"-- ActivityRepository.reviews_history\n"
+                    f"-- username={effective_username!r}, start_date={start_date!r}, end_date={end_date!r}"
+                )
 
         elif query_id == "cassandra_req_4":
             rows = activity_repo.reviews_history_by_rating(
@@ -530,13 +566,26 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
             )
 
         elif query_id == "cassandra_req_5":
-            rows = activity_repo.movie_reviews_history(
-                movie_title=params.get("movie_title", ""),
-            )
-            raw_query = (
-                f"-- ActivityRepository.movie_reviews_history\n"
-                f"-- movie_title={params.get('movie_title', '')!r}"
-            )
+            htype = (params.get("history_type") or "reviews").strip().lower()
+            if htype == "my_lists":
+                rows = activity_repo.list_activity_history(
+                    username=effective_username,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                raw_query = (
+                    f"-- ActivityRepository.list_activity_history\n"
+                    f"-- username={effective_username!r}, start_date={start_date!r}, end_date={end_date!r}"
+                )
+            else:
+                rows = activity_repo.movie_activity_history(
+                    movie_title=params.get("movie_title", ""),
+                    history_type=htype,
+                )
+                raw_query = (
+                    f"-- ActivityRepository.movie_activity_history\n"
+                    f"-- movie_title={params.get('movie_title', '')!r}, history_type={htype!r}"
+                )
 
         elif query_id == "cassandra_req_6":
             rows = activity_repo.liked_reviews_history(
@@ -587,9 +636,23 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
             except Exception:
                 client = None
 
+        mongo_db = None
+        try:
+            hub = UnifiedDatabaseConnection.get_instance()
+            if hub:
+                mongo_db = hub.mongodb
+        except Exception:
+            pass
+        if mongo_db is None:
+            try:
+                mongo = MongoConnection()
+                mongo_db = mongo.database if mongo.initialized else None
+            except Exception:
+                mongo_db = None
+
         is_live = client is not None
         query_language = "graphql"
-        recs_repo = RecommendationsRepository(client=client)
+        recs_repo = RecommendationsRepository(client=client, mongo=mongo_db)
 
         if query_id == "dgraph_req_1":
             rows = recs_repo.users_who_liked_my_review(
@@ -635,11 +698,10 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
         elif query_id == "dgraph_req_5":
             rows = recs_repo.movies_sharing_actor_with_liked_movie(
                 username=effective_username,
-                list_name=params.get("list_name", ""),
             )
             raw_query = (
                 f"# RecommendationsRepository.movies_sharing_actor_with_liked_movie\n"
-                f"# username={effective_username!r}, list_name={params.get('list_name', '')!r}"
+                f"# username={effective_username!r}"
             )
 
         elif query_id == "dgraph_req_6":
@@ -657,11 +719,10 @@ def execute_query(query_id: str, params: Dict[str, str]) -> QueryResult:
         elif query_id == "dgraph_req_7":
             rows = recs_repo.movies_in_own_list_liked_by_friends(
                 username=effective_username,
-                list_name=params.get("list_name", ""),
             )
             raw_query = (
                 f"# RecommendationsRepository.movies_in_own_list_liked_by_friends\n"
-                f"# username={effective_username!r}, list_name={params.get('list_name', '')!r}"
+                f"# username={effective_username!r}"
             )
 
         elif query_id == "dgraph_req_8":

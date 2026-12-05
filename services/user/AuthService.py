@@ -22,7 +22,7 @@ from pymongo.collection import Collection
 from pymongo.errors import DuplicateKeyError
 
 from databases.mongodb import MongoConnection
-from databases.dgraph import DgraphConnection
+from databases.dgraph.sync import DgraphSyncService
 from services.user.SettingsService import SettingsService
 
 DEMO_DEFAULT_PASSWORD = "demo123"
@@ -157,34 +157,8 @@ class AuthService:
         return users_col
 
     def _create_dgraph_user_node(self, user_id: str, username: str, email: str) -> None:
-        """Creates the initial User node in Dgraph when a new user registers."""
-        try:
-            dgraph = DgraphConnection()
-            if not dgraph.initialized or dgraph.client is None:
-                return
-            client = dgraph.client
-        except Exception:
-            return
-
-        txn = client.txn()
-        try:
-            nquads_payload = {
-                "uid": f"_:{username}",
-                "dgraph.type": "User",
-                "user_id": user_id,
-                "username": username,
-                "email": email,
-                "followers": 0,
-                "views_count": 0,
-            }
-            mutation = pydgraph.Mutation(
-                set_json=json.dumps(nquads_payload).encode("utf-8")
-            )
-            txn.mutate(mutation, commit_now=True)
-        except Exception:
-            pass
-        finally:
-            txn.discard()
+        """Upserts the minimal User node (`mongo_id` only) in Dgraph when a user registers."""
+        DgraphSyncService().sync_user(user_id)
 
     def ensure_default_admin(self) -> None:
         """Ensures the default admin user exists in MongoDB with `role='admin'`."""

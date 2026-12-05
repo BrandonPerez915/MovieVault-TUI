@@ -17,7 +17,8 @@ import pydgraph
 from pymongo.database import Database
 
 from databases.mongodb import MongoConnection
-from databases.dgraph import DgraphConnection
+from databases.cassandra.sync import CassandraSyncService
+from databases.dgraph.sync import DgraphSyncService
 from services.user.AuthService import UserSession
 from services.movies.CatalogService import CatalogService
 from services.user.SettingsService import SettingsService
@@ -107,6 +108,8 @@ class ActionService:
         movie_oid: ObjectId,
         resolved_title: str,
         resolved_poster: str,
+        watched_at: Optional[datetime] = None,
+        viewed_on: str = "Streaming",
     ) -> bool:
         """
         Internal helper that marks a movie as watched in `db["movies"].watched_by`
@@ -139,7 +142,14 @@ class ActionService:
 
         if user_doc is not None:
             watched_list = list(user_doc.get("watched_movies") or [])
-            entry: Dict[str, Any] = {"id": movie_oid, "title": resolved_title}
+            ts = watched_at or datetime.now(timezone.utc)
+            clean_platform = (viewed_on or "Streaming").strip() or "Streaming"
+            entry: Dict[str, Any] = {
+                "id": movie_oid,
+                "title": resolved_title,
+                "watched_at": ts,
+                "viewed_on": clean_platform,
+            }
             if resolved_poster:
                 entry["poster_url"] = resolved_poster
             watched_list.append(entry)
@@ -208,24 +218,35 @@ class ActionService:
         self,
         user: UserSession,
         movie_title: str,
+        viewed_on: str = "Streaming",
+        watched_at: Optional[datetime] = None,
     ) -> Tuple[bool, str]:
         """
-        Marks a movie as watched by `user` and persists the state in MongoDB.
+        Marks (or unmarks) a movie as watched by `user` and persists the state
+        and viewing platform (`viewed_on`) in MongoDB, Dgraph, and Cassandra.
         """
         clean_title = (movie_title or "").strip()
         if not clean_title:
             return False, "Movie title is required."
+        clean_platform = (viewed_on or "Streaming").strip() or "Streaming"
 
         db = self._get_mongo_db()
         if db is None:
             return False, "MongoDB is not connected."
 
         try:
+            now = watched_at or datetime.now(timezone.utc)
             movie_oid, resolved_title, resolved_poster = self._resolve_movie_reference(
                 db, clean_title
             )
             newly_marked = self._ensure_movie_watched_in_db(
-                db, user.username, movie_oid, resolved_title, resolved_poster
+                db,
+                user.username,
+                movie_oid,
+                resolved_title,
+                resolved_poster,
+                watched_at=now,
+                viewed_on=clean_platform,
             )
             if not newly_marked:
                 rx_user = {"$regex": f"^{re.escape(user.username)}$", "$options": "i"}
@@ -254,8 +275,23 @@ class ActionService:
                         {"_id": user_doc["_id"]},
                         {"$set": {"watched_movies": updated_watched_movies}},
                     )
+                    DgraphSyncService().sync_watched(
+                        str(user_doc["_id"]), str(movie_oid), active=False
+                    )
                 return True, f"Removed '{resolved_title}' from watched movies."
-            return True, f"'{resolved_title}' marked as watched by @{user.username}."
+            u_oid_str = str(_safe_object_id(user.user_id))
+            DgraphSyncService().sync_watched(
+                u_oid_str, str(movie_oid), watched_at=now, active=True
+            )
+            m_meta = db["movies"].find_one({"_id": movie_oid}, {"genres": 1}) or {}
+            CassandraSyncService().log_watch(
+                user_oid=u_oid_str,
+                movie_oid=str(movie_oid),
+                genres=m_meta.get("genres") or [],
+                viewed_on=clean_platform,
+                watched_at=now,
+            )
+            return True, f"'{resolved_title}' marked as watched on {clean_platform} by @{user.username}."
         except Exception as exc:
             return False, f"Error marking movie as watched: {exc}"
 
@@ -263,6 +299,7 @@ class ActionService:
         self,
         user: UserSession,
         movie_title: str,
+        liked_at: Optional[datetime] = None,
     ) -> Tuple[bool, str]:
         """
         Toggles a like from `user` on `movie_title` (persisted in MongoDB across runs).
@@ -312,7 +349,31 @@ class ActionService:
                         {"_id": user_doc["_id"]},
                         {"$set": {"liked_movies": updated_liked_movies}},
                     )
+                    DgraphSyncService().sync_liked_movie(
+                        str(user_doc["_id"]), str(movie_oid), active=False
+                    )
+                    m_meta = db["movies"].find_one({"_id": movie_oid}, {"genres": 1}) or {}
+                    CassandraSyncService().update_watch_liked(
+                        user_oid=str(user_doc["_id"]),
+                        movie_oid=str(movie_oid),
+                        liked=False,
+                        genres=m_meta.get("genres") or [],
+                    )
                 return True, f"Removed like from '{resolved_title}'."
+            u_oid_str = str(_safe_object_id(user.user_id))
+            DgraphSyncService().sync_liked_movie(
+                u_oid_str,
+                str(movie_oid),
+                liked_at=liked_at or datetime.now(timezone.utc),
+                active=True,
+            )
+            m_meta = db["movies"].find_one({"_id": movie_oid}, {"genres": 1}) or {}
+            CassandraSyncService().update_watch_liked(
+                user_oid=u_oid_str,
+                movie_oid=str(movie_oid),
+                liked=True,
+                genres=m_meta.get("genres") or [],
+            )
             return True, f"You liked '{resolved_title}'! ♥"
         except Exception as exc:
             return False, f"Error liking movie: {exc}"
@@ -326,6 +387,7 @@ class ActionService:
         content: str,
         liked: bool = False,
         viewed_on: str = "Streaming",
+        created_at: Optional[datetime] = None,
     ) -> Tuple[bool, str]:
         """
         Creates or updates `user`'s review for `movie_title`:
@@ -351,7 +413,7 @@ class ActionService:
                 db, clean_title
             )
             user_oid = _safe_object_id(user.user_id)
-            now = datetime.now(timezone.utc)
+            now = created_at or datetime.now(timezone.utc)
 
             rx_user = {"$regex": f"^{re.escape(user.username)}$", "$options": "i"}
             rx_title = {"$regex": f"^{re.escape(resolved_title)}$", "$options": "i"}
@@ -364,7 +426,13 @@ class ActionService:
             )
 
             self._ensure_movie_watched_in_db(
-                db, user.username, movie_oid, resolved_title, resolved_poster
+                db,
+                user.username,
+                movie_oid,
+                resolved_title,
+                resolved_poster,
+                watched_at=now,
+                viewed_on=viewed_on,
             )
             if liked:
                 self._ensure_movie_liked_in_db(
@@ -388,6 +456,27 @@ class ActionService:
                     update_ops["$inc"] = {"likes": 1}
 
                 db["reviews"].update_one({"_id": existing_review["_id"]}, update_ops)
+                sync = DgraphSyncService()
+                sync.sync_review(
+                    str(existing_review["_id"]),
+                    str(user_oid),
+                    str(movie_oid),
+                    rating=float(rating),
+                    created_at=now,
+                )
+                if liked:
+                    sync.sync_liked_movie(str(user_oid), str(movie_oid), liked_at=now, active=True)
+                m_meta = db["movies"].find_one({"_id": movie_oid}, {"genres": 1}) or {}
+                CassandraSyncService().log_review(
+                    review_oid=str(existing_review["_id"]),
+                    user_oid=str(user_oid),
+                    movie_oid=str(movie_oid),
+                    rating=float(rating),
+                    liked=liked,
+                    genres=m_meta.get("genres") or [],
+                    viewed_on=viewed_on,
+                    created_at=now,
+                )
                 return (
                     True,
                     f"Your review for '{resolved_title}' ({rating:.1f}★) was updated in MongoDB.",
@@ -409,7 +498,28 @@ class ActionService:
                 "comments_count": 0,
                 "created_at": now,
             }
-            db["reviews"].insert_one(review_doc)
+            ins_res = db["reviews"].insert_one(review_doc)
+            sync = DgraphSyncService()
+            sync.sync_review(
+                str(ins_res.inserted_id),
+                str(user_oid),
+                str(movie_oid),
+                rating=float(rating),
+                created_at=now,
+            )
+            if liked:
+                sync.sync_liked_movie(str(user_oid), str(movie_oid), liked_at=now, active=True)
+            m_meta = db["movies"].find_one({"_id": movie_oid}, {"genres": 1}) or {}
+            CassandraSyncService().log_review(
+                review_oid=str(ins_res.inserted_id),
+                user_oid=str(user_oid),
+                movie_oid=str(movie_oid),
+                rating=float(rating),
+                liked=liked,
+                genres=m_meta.get("genres") or [],
+                viewed_on=viewed_on,
+                created_at=now,
+            )
 
             return (
                 True,
@@ -423,6 +533,7 @@ class ActionService:
         user: UserSession,
         movie_title: str,
         review_owner: str,
+        liked_at: Optional[datetime] = None,
     ) -> Tuple[bool, str]:
         """
         Toggles a like from `user` to `review_owner`'s review of `movie_title`.
@@ -465,6 +576,14 @@ class ActionService:
                         }
                     },
                 )
+                u_oid_str = str(_safe_object_id(user.user_id))
+                DgraphSyncService().sync_liked_review(
+                    u_oid_str, str(rev_doc["_id"]), active=False
+                )
+                CassandraSyncService().delete_liked_review(
+                    user_oid=u_oid_str,
+                    review_oid=str(rev_doc["_id"]),
+                )
                 return (
                     True,
                     f"Like removed from @{clean_owner}'s review of '{clean_title}'.",
@@ -476,6 +595,17 @@ class ActionService:
                     "$addToSet": {"liked_by": user.username},
                     "$inc": {"likes": 1},
                 },
+            )
+            u_oid_str = str(_safe_object_id(user.user_id))
+            DgraphSyncService().sync_liked_review(u_oid_str, str(rev_doc["_id"]), active=True)
+            rev_owner_id = str((rev_doc.get("owner") or {}).get("id") or "")
+            rev_movie_id = str((rev_doc.get("movie") or {}).get("id") or "")
+            CassandraSyncService().log_liked_review(
+                user_oid=u_oid_str,
+                review_oid=str(rev_doc["_id"]),
+                review_owner_oid=rev_owner_id,
+                movie_oid=rev_movie_id,
+                liked_at=liked_at,
             )
             return (
                 True,
@@ -586,6 +716,16 @@ class ActionService:
                     {"$set": {"lists": user_lists}},
                 )
                 user.lists_count = len(user_lists)
+                DgraphSyncService().sync_list_movie(
+                    str(user_doc["_id"]), clean_list, str(movie_oid), active=True
+                )
+                CassandraSyncService().log_list_activity(
+                    user_oid=str(user_doc["_id"]),
+                    action="added_movie",
+                    list_name=clean_list,
+                    movie_oid=str(movie_oid),
+                    list_owner_oid=str(user_doc["_id"]),
+                )
 
             return (
                 True,
@@ -649,6 +789,12 @@ class ActionService:
                         {"$set": {"lists": user_lists}},
                     )
                 user.lists_count = len(user_lists)
+                CassandraSyncService().log_list_activity(
+                    user_oid=str(user_doc["_id"]),
+                    action="created",
+                    list_name=clean_name,
+                    list_owner_oid=str(user_doc["_id"]),
+                )
 
             return True, f"List '{clean_name}' created in MongoDB."
         except Exception as exc:
@@ -725,6 +871,13 @@ class ActionService:
             user_doc = db["users"].find_one({"username": rx_user})
             if user_doc is not None:
                 user_lists = list(user_doc.get("lists") or [])
+                removed_oids = [
+                    str(m.get("id"))
+                    for item in user_lists
+                    if str(item.get("name") or "").lower() == clean_list.lower()
+                    for m in (item.get("movies") or [])
+                    if str(m.get("title") or "").lower() == clean_movie.lower() and m.get("id")
+                ]
                 for item in user_lists:
                     if str(item.get("name") or "").lower() == clean_list.lower():
                         item["movies"] = [
@@ -736,6 +889,17 @@ class ActionService:
                     {"_id": user_doc["_id"]},
                     {"$set": {"lists": user_lists}},
                 )
+                for m_oid in removed_oids:
+                    DgraphSyncService().sync_list_movie(
+                        str(user_doc["_id"]), clean_list, m_oid, active=False
+                    )
+                    CassandraSyncService().log_list_activity(
+                        user_oid=str(user_doc["_id"]),
+                        action="removed_movie",
+                        list_name=clean_list,
+                        movie_oid=m_oid,
+                        list_owner_oid=str(user_doc["_id"]),
+                    )
 
             return True, f"Movie '{clean_movie}' removed from '{clean_list}'."
         except Exception as exc:
@@ -745,6 +909,7 @@ class ActionService:
         self,
         user: UserSession,
         target_username: str,
+        followed_at: Optional[datetime] = None,
     ) -> Tuple[bool, str]:
         """
         Logs that `user` follows `target_username`, persisting in MongoDB (`users`)
@@ -757,12 +922,15 @@ class ActionService:
             return False, "You cannot follow your own account."
 
         db = self._get_mongo_db()
+        user_oid_str = ""
+        target_oid_str = ""
         if db is not None:
             try:
                 rx_user = {"$regex": f"^{re.escape(user.username)}$", "$options": "i"}
                 rx_target = {"$regex": f"^{re.escape(clean_target)}$", "$options": "i"}
                 target_doc = db["users"].find_one({"username": rx_target})
                 if target_doc is not None:
+                    target_oid_str = str(target_doc["_id"])
                     clean_target = target_doc.get("username", clean_target)
                     existing_followers = {
                         str(u).lower() for u in (target_doc.get("followers") or [])
@@ -777,6 +945,7 @@ class ActionService:
 
                 user_doc = db["users"].find_one({"username": rx_user})
                 if user_doc is not None:
+                    user_oid_str = str(user_doc["_id"])
                     existing_following = {
                         str(u).lower() for u in (user_doc.get("following") or [])
                     }
@@ -789,31 +958,11 @@ class ActionService:
             except Exception as exc:
                 return False, f"Error saving follow in MongoDB: {exc}"
 
-        try:
-            dgraph = DgraphConnection()
-            if dgraph.initialized and dgraph.client is not None:
-                txn = dgraph.client.txn()
-                try:
-                    mutation_payload = {
-                        "uid": f"_:{user.username}",
-                        "dgraph.type": "User",
-                        "username": user.username,
-                        "follows": [
-                            {
-                                "uid": f"_:{clean_target}",
-                                "dgraph.type": "User",
-                                "username": clean_target,
-                            }
-                        ],
-                    }
-                    mutation = pydgraph.Mutation(
-                        set_json=json.dumps(mutation_payload).encode("utf-8")
-                    )
-                    txn.mutate(mutation, commit_now=True)
-                finally:
-                    txn.discard()
-        except Exception:
-            pass
+        if user_oid_str and target_oid_str:
+            DgraphSyncService().sync_follow(user_oid_str, target_oid_str, active=True)
+            CassandraSyncService().log_follow(
+                user_oid_str, target_oid_str, followed_at=followed_at
+            )
 
         return True, f"Now following @{clean_target}."
 
@@ -832,12 +981,15 @@ class ActionService:
             return False, "You cannot unfollow your own account."
 
         db = self._get_mongo_db()
+        user_oid_str = ""
+        target_oid_str = ""
         if db is not None:
             try:
                 rx_user = {"$regex": f"^{re.escape(user.username)}$", "$options": "i"}
                 rx_target = {"$regex": f"^{re.escape(clean_target)}$", "$options": "i"}
                 user_doc = db["users"].find_one({"username": rx_user})
                 if user_doc is not None:
+                    user_oid_str = str(user_doc["_id"])
                     new_following = [
                         u
                         for u in (user_doc.get("following") or [])
@@ -850,6 +1002,7 @@ class ActionService:
 
                 target_doc = db["users"].find_one({"username": rx_target})
                 if target_doc is not None:
+                    target_oid_str = str(target_doc["_id"])
                     new_followers = [
                         u
                         for u in (target_doc.get("followers") or [])
@@ -861,6 +1014,9 @@ class ActionService:
                     )
             except Exception as exc:
                 return False, f"Error unfollowing in MongoDB: {exc}"
+
+        if user_oid_str and target_oid_str:
+            DgraphSyncService().sync_follow(user_oid_str, target_oid_str, active=False)
 
         return True, f"Unfollowed @{clean_target}."
 

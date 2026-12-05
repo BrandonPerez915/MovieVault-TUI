@@ -548,6 +548,8 @@ class ProfileService:
             "liked": False,
             "likes_count": 0,
             "existing_review": None,
+            "watched_at": None,
+            "viewed_on": "",
         }
         clean_user = (username or "").strip().lstrip("@")
         clean_title = (movie_title or "").strip()
@@ -564,16 +566,20 @@ class ProfileService:
                 {"watched_movies": 1, "liked_movies": 1},
             )
             if user_doc:
-                watched_titles = {
-                    str(m.get("title") or "").lower()
-                    for m in (user_doc.get("watched_movies") or [])
-                }
+                for m in user_doc.get("watched_movies") or []:
+                    if not isinstance(m, dict):
+                        continue
+                    same_id = bool(movie_id and str(m.get("id") or "") == str(movie_id))
+                    same_title = str(m.get("title") or "").lower() == clean_title.lower()
+                    if same_id or same_title:
+                        state["watched"] = True
+                        state["watched_at"] = m.get("watched_at")
+                        state["viewed_on"] = str(m.get("viewed_on") or "")
+                        break
                 liked_titles = {
                     str(m.get("title") or "").lower()
                     for m in (user_doc.get("liked_movies") or [])
                 }
-                if clean_title.lower() in watched_titles:
-                    state["watched"] = True
                 if clean_title.lower() in liked_titles:
                     state["liked"] = True
 
@@ -581,6 +587,8 @@ class ProfileService:
                 {"owner.username": rx_user, "movie.title": rx_title}
             )
             if rev_doc is not None:
+                if state["watched"] and state["watched_at"] is None:
+                    state["watched_at"] = rev_doc.get("created_at")
                 state["existing_review"] = {
                     "_id": str(rev_doc.get("_id", "")),
                     "rating": float(rev_doc.get("rating") or 5.0),

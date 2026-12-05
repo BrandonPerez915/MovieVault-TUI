@@ -3,7 +3,7 @@ Query catalog metadata and formatting helpers (`services/query/QueryCatalogServi
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -13,6 +13,7 @@ class QueryParam:
     label: str
     default: str
     placeholder: str = ""
+    options: List[Tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -324,8 +325,9 @@ QUERIES: List[QuerySpec] = [
         ),
         params=[
             QueryParam("username", "Username (empty = active)", "", "Username"),
-            QueryParam("start_date", "Start Date (Optional)", "", "Optional: YYYY-MM-DD (default: last 30 days)"),
-            QueryParam("end_date", "End Date (Optional)", "", "Optional: YYYY-MM-DD (default: today)"),
+            QueryParam("genre", "Genre (Optional)", "", "e.g. Sci-Fi, Drama"),
+            QueryParam("start_date", "Start Date (Optional)", "", "YYYY-MM-DD"),
+            QueryParam("end_date", "End Date (Optional)", "", "YYYY-MM-DD"),
         ],
         expected_columns=["watch_date", "movie_title", "my_rating", "liked", "viewed_on"],
     ),
@@ -361,8 +363,10 @@ QUERIES: List[QuerySpec] = [
         ),
         params=[
             QueryParam("username", "Username (empty = active)", "", "Username"),
-            QueryParam("start_date", "Start Date (Optional)", "", "Optional: YYYY-MM-DD (default: last 30 days)"),
-            QueryParam("end_date", "End Date (Optional)", "", "Optional: YYYY-MM-DD (default: today)"),
+            QueryParam("min_rating", "Min Rating (Optional)", "", "0.0 - 5.0"),
+            QueryParam("max_rating", "Max Rating (Optional)", "", "0.0 - 5.0"),
+            QueryParam("start_date", "Start Date (Optional)", "", "YYYY-MM-DD"),
+            QueryParam("end_date", "End Date (Optional)", "", "YYYY-MM-DD"),
         ],
         expected_columns=[
             "movie_title",
@@ -403,24 +407,38 @@ QUERIES: List[QuerySpec] = [
     QuerySpec(
         id="cassandra_req_5",
         req_number=5,
-        title="Cassandra Req 5: Movie review history",
+        title="Cassandra Req 5: General activity",
         database="Cassandra",
         module_id="cassandra_activity",
+        requires_active_user=True,
         description=(
-            "History of all user reviews written for a specific movie, "
-            "ordered primarily by date DESC and secondarily by rating DESC."
+            "General historical activity: query a movie's reviews, review likes, watches, or list events, "
+            "or your own movie list activity over time."
         ),
         params=[
-            QueryParam("movie_title", "Movie Title", "Inception", "Default: Inception — exact movie title"),
+            QueryParam(
+                "history_type",
+                "History Type",
+                "reviews",
+                "Select history type",
+                options=[
+                    ("Movie Reviews", "reviews"),
+                    ("Movie Review Likes", "likes"),
+                    ("Movie Watches", "watches"),
+                    ("Movie List Activity", "lists"),
+                    ("My List Activity", "my_lists"),
+                ],
+            ),
+            QueryParam("movie_title", "Movie Title (for movie history)", "Inception", "Inception"),
+            QueryParam("start_date", "Start Date (Optional)", "", "YYYY-MM-DD"),
+            QueryParam("end_date", "End Date (Optional)", "", "YYYY-MM-DD"),
         ],
         expected_columns=[
             "movie_title",
-            "release_year",
-            "rating",
             "username",
-            "liked",
+            "action",
+            "detail",
             "timestamp",
-            "review_content",
         ],
     ),
     QuerySpec(
@@ -436,8 +454,8 @@ QUERIES: List[QuerySpec] = [
         ),
         params=[
             QueryParam("username", "Username (empty = active)", "", "Username"),
-            QueryParam("start_date", "Start Date (Optional)", "", "Optional: YYYY-MM-DD (default: last 30 days)"),
-            QueryParam("end_date", "End Date (Optional)", "", "Optional: YYYY-MM-DD (default: today)"),
+            QueryParam("start_date", "Start Date (Optional)", "", "YYYY-MM-DD"),
+            QueryParam("end_date", "End Date (Optional)", "", "YYYY-MM-DD"),
         ],
         expected_columns=[
             "username",
@@ -461,8 +479,8 @@ QUERIES: List[QuerySpec] = [
         ),
         params=[
             QueryParam("username", "Username (empty = active)", "", "Username"),
-            QueryParam("start_date", "Start Date (Optional)", "", "Optional: YYYY-MM-DD (default: last 30 days)"),
-            QueryParam("end_date", "End Date (Optional)", "", "Optional: YYYY-MM-DD (default: today)"),
+            QueryParam("start_date", "Start Date (Optional)", "", "YYYY-MM-DD"),
+            QueryParam("end_date", "End Date (Optional)", "", "YYYY-MM-DD"),
         ],
         expected_columns=[
             "username",
@@ -488,8 +506,8 @@ QUERIES: List[QuerySpec] = [
         ),
         params=[
             QueryParam("username", "Username (empty = active)", "", "Username"),
-            QueryParam("start_date", "Start Date (Optional)", "", "Optional: YYYY-MM-DD (default: last 30 days)"),
-            QueryParam("end_date", "End Date (Optional)", "", "Optional: YYYY-MM-DD (default: today)"),
+            QueryParam("start_date", "Start Date (Optional)", "", "YYYY-MM-DD"),
+            QueryParam("end_date", "End Date (Optional)", "", "YYYY-MM-DD"),
         ],
         expected_columns=[
             "username",
@@ -576,14 +594,13 @@ QUERIES: List[QuerySpec] = [
         module_id="dgraph_recommendations",
         requires_active_user=True,
         description=(
-            "Recommends up to 5 unwatched movies not in the specified list that feature "
-            "an actor from a movie the user watched and liked (by impact DESC)."
+            "Recommends up to 5 unwatched movies that feature an actor present in "
+            "one or more movies liked by the user, ordered by impact_score DESC."
         ),
         params=[
             QueryParam("username", "Username (empty = active)", "", "Username"),
-            QueryParam("list_name", "List to exclude", "Watchlist", "Default: Watchlist — personal list name"),
         ],
-        expected_columns=["movie_title", "release_year", "shared_actor", "impact_score"],
+        expected_columns=["movie_title", "release_year", "shared_actor", "impact_score", "why_recommended"],
     ),
     QuerySpec(
         id="dgraph_req_6",
@@ -606,19 +623,27 @@ QUERIES: List[QuerySpec] = [
     QuerySpec(
         id="dgraph_req_7",
         req_number=7,
-        title="Dgraph Req 7: Unwatched movies in own list liked by friends",
+        title="Dgraph Req 7: Unwatched movies in my lists liked by friends",
         database="Dgraph",
         module_id="dgraph_recommendations",
         requires_active_user=True,
         description=(
-            "Recommends movies in a selected personal list, not yet watched by "
-            "the user but liked by friends, ordered by impact DESC."
+            "Scans all personal lists of the user (deduplicating movies) and recommends "
+            "unwatched movies with the most friend likes, ordered by friend likes and impact_score DESC."
         ),
         params=[
             QueryParam("username", "Username (empty = active)", "", "Username"),
-            QueryParam("list_name", "Personal List", "Watchlist", "Default: Watchlist — your list name"),
         ],
-        expected_columns=["movie_title", "release_year", "duration_minutes", "avg_rating"],
+        expected_columns=[
+            "movie_title",
+            "release_year",
+            "duration_minutes",
+            "avg_rating",
+            "impact_score",
+            "in_lists",
+            "friend_likes_count",
+            "friends_who_liked",
+        ],
     ),
     QuerySpec(
         id="dgraph_req_8",

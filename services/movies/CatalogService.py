@@ -599,6 +599,18 @@ class CatalogService:
             )
             if res.upserted_id is not None:
                 movie_doc["_id"] = res.upserted_id
+                try:
+                    from databases.dgraph.sync import DgraphSyncService
+
+                    DgraphSyncService().sync_movie(
+                        str(res.upserted_id),
+                        impact_score=impact_score,
+                        director_oids=[str(d["id"]) for d in directors_embedded if d.get("id")],
+                        actor_oids=[str(a["id"]) for a in cast_embedded if a.get("id")],
+                        genres=genres,
+                    )
+                except Exception:
+                    pass
                 return movie_doc, True, new_actors_count, new_directors_count
             saved = movies_col.find_one({"tmdb_id": int(tmdb_id)})
             return saved, False, new_actors_count, new_directors_count

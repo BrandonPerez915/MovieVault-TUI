@@ -388,6 +388,50 @@ def build_exact_query_snippets(
 
     if spec.database == "MongoDB":
         from config import MONGO_DATABASE_NAME, MONGO_URL
+        from databases.mongodb.queries import (
+            build_actor_impact_pipeline,
+            build_user_wrapped_pipeline,
+        )
+
+        explain_suffix = '.explain("executionStats")' if include_explain else ""
+
+        if query_id in ("mongo_req_7", "mongo_req_8"):
+            if query_id == "mongo_req_7":
+                col_name = "movies"
+                actor_name = (params.get("actor_name") or "").strip() or "Leonardo DiCaprio"
+                pipeline = build_actor_impact_pipeline(actor_name)
+            else:
+                col_name = "reviews"
+                pipeline = build_user_wrapped_pipeline(effective_username)
+
+            pipe_js = json.dumps(pipeline, indent=2, ensure_ascii=False)
+            mongosh_cmd = (
+                f"db.{col_name}.aggregate(\n"
+                f"{pipe_js}\n"
+                f"){explain_suffix}"
+            )
+            py_tail = (
+                f'result = db.command("explain", {{"aggregate": "{col_name}", "pipeline": pipeline, "cursor": {{}}}}, verbosity="executionStats")'
+                if include_explain
+                else f'results = list(db["{col_name}"].aggregate(pipeline))'
+            )
+            pymongo_code = (
+                "from pymongo import MongoClient\n\n"
+                f'client = MongoClient("{MONGO_URL}")\n'
+                f'db = client["{MONGO_DATABASE_NAME}"]\n\n'
+                f"pipeline = {pipe_js}\n\n"
+                f"{py_tail}"
+            )
+            return {
+                "engine": "MongoDB",
+                "title": spec.title,
+                "native_label": "mongosh",
+                "python_label": "Python (PyMongo)",
+                "formats": {
+                    "native": ("javascript", mongosh_cmd),
+                    "python": ("python", pymongo_code),
+                },
+            }
 
         hub = UnifiedDatabaseConnection.get_instance()
         mspec = _build_mongo_query_spec(query_id, params, db=hub.mongodb)
@@ -399,13 +443,12 @@ def build_exact_query_snippets(
         page_size = mspec["limit"]
 
         flt_js = json.dumps(flt, indent=2, ensure_ascii=False)
-        proj_js = json.dumps(proj, ensure_ascii=False)
+        proj_js = json.dumps(proj, indent=2, ensure_ascii=False)
         sort_js = json.dumps(sort_spec, ensure_ascii=False)
-        explain_suffix = '.explain("executionStats")' if include_explain else ""
         mongosh_cmd = (
             f"db.{col_name}.find(\n"
             f"{flt_js},\n"
-            f"  {proj_js}\n"
+            f"{proj_js}\n"
             f").sort({sort_js}).skip({skip_n}).limit({page_size}){explain_suffix}"
         )
 
@@ -446,93 +489,105 @@ def build_exact_query_snippets(
 
         sd = (params.get("start_date") or "").strip()
         ed = (params.get("end_date") or "").strip()
-        date_clauses: List[str] = []
+        watch_clauses: List[str] = []
         if sd:
-            date_clauses.append(f"watch_date >= '{sd}'")
+            watch_clauses.append(f"watched_at >= '{sd} 00:00:00'")
         if ed:
-            date_clauses.append(f"watch_date <= '{ed}'")
-        ts_clauses: List[str] = []
+            watch_clauses.append(f"watched_at <= '{ed} 23:59:59'")
+        created_clauses: List[str] = []
         if sd:
-            ts_clauses.append(f"timestamp >= '{sd} 00:00:00'")
+            created_clauses.append(f"created_at >= '{sd} 00:00:00'")
         if ed:
-            ts_clauses.append(f"timestamp <= '{ed} 23:59:59'")
+            created_clauses.append(f"created_at <= '{ed} 23:59:59'")
 
         if query_id == "cassandra_req_1":
-            extra = (" AND " + " AND ".join(date_clauses)) if date_clauses else ""
+            extra = (" AND " + " AND ".join(watch_clauses)) if watch_clauses else ""
             cql = (
+                f"-- 1) Resolve username='{effective_username}' -> user_oid in MongoDB\n"
+                f"-- 2) Partition-scoped slice in Cassandra; batch-hydrate movie_oid from MongoDB\n"
                 f"USE {CASSANDRA_KEYSPACE};\n"
-                f"SELECT watch_date, movie_title, my_rating, liked, viewed_on\n"
+                f"SELECT watched_at, movie_oid, rating, liked, viewed_on\n"
                 f"FROM user_watch_history\n"
-                f"WHERE username = '{effective_username}'{extra}\n"
-                f"ORDER BY watch_date DESC;"
+                f"WHERE user_oid = '<user_oid>'{extra};"
             )
         elif query_id == "cassandra_req_2":
-            genre = (params.get("genre") or "Sci-Fi").strip()
-            extra = (" AND " + " AND ".join(date_clauses)) if date_clauses else ""
+            from databases.cassandra.sync import normalize_genre_key
+            genre = normalize_genre_key(params.get("genre") or "Sci-Fi")
+            extra = (" AND " + " AND ".join(watch_clauses)) if watch_clauses else ""
             cql = (
+                f"-- 1) Resolve username='{effective_username}' -> user_oid in MongoDB\n"
+                f"-- 2) Partition-scoped slice in Cassandra; batch-hydrate movie_oid from MongoDB\n"
                 f"USE {CASSANDRA_KEYSPACE};\n"
-                f"SELECT watch_date, movie_title, my_rating, liked, viewed_on\n"
+                f"SELECT watched_at, movie_oid, rating, liked, viewed_on\n"
                 f"FROM user_watch_history_by_genre\n"
-                f"WHERE username = '{effective_username}' AND genre = '{genre}'{extra}\n"
-                f"ORDER BY watch_date DESC;"
+                f"WHERE user_oid = '<user_oid>' AND genre = '{genre}'{extra};"
             )
         elif query_id == "cassandra_req_3":
-            extra = (" AND " + " AND ".join(ts_clauses)) if ts_clauses else ""
+            extra = (" AND " + " AND ".join(created_clauses)) if created_clauses else ""
             cql = (
+                f"-- 1) Resolve username='{effective_username}' -> user_oid in MongoDB\n"
+                f"-- 2) Slice user_review_history; batch-hydrate movie_oid & review_oid from MongoDB\n"
                 f"USE {CASSANDRA_KEYSPACE};\n"
-                f"SELECT movie_title, release_year, rating, liked, timestamp, review_content\n"
+                f"SELECT created_at, rating, review_oid, movie_oid, liked\n"
                 f"FROM user_review_history\n"
-                f"WHERE username = '{effective_username}'{extra}\n"
-                f"ORDER BY timestamp DESC;"
+                f"WHERE user_oid = '<user_oid>'{extra};"
             )
         elif query_id == "cassandra_req_4":
             min_r = _parse_float(params.get("min_rating"), 3.5)
             max_r = _parse_float(params.get("max_rating"), 5.0)
-            extra = (" AND " + " AND ".join(ts_clauses)) if ts_clauses else ""
+            extra = (" AND " + " AND ".join(created_clauses)) if created_clauses else ""
             cql = (
+                f"-- 1) Resolve username='{effective_username}' -> user_oid in MongoDB\n"
+                f"-- 2) Slice user_review_history (no ALLOW FILTERING), filter rating in [{min_r}, {max_r}]\n"
+                f"-- 3) Batch-hydrate movie_oid & review_oid from MongoDB\n"
                 f"USE {CASSANDRA_KEYSPACE};\n"
-                f"SELECT movie_title, release_year, rating, liked, timestamp, review_content\n"
+                f"SELECT created_at, rating, review_oid, movie_oid, liked\n"
                 f"FROM user_review_history\n"
-                f"WHERE username = '{effective_username}'{extra}\n"
-                f"  AND rating >= {min_r} AND rating <= {max_r}\n"
-                f"ORDER BY timestamp DESC\n"
-                f"ALLOW FILTERING;"
+                f"WHERE user_oid = '<user_oid>'{extra};"
             )
         elif query_id == "cassandra_req_5":
             mt = (params.get("movie_title") or "Inception").strip()
             cql = (
+                f"-- 1) Resolve movie='{mt}' -> movie_oid in MongoDB\n"
+                f"-- 2) Slice movie_review_history (clustered by created_at DESC, rating DESC)\n"
+                f"-- 3) Batch-hydrate user_oid & review_oid from MongoDB\n"
                 f"USE {CASSANDRA_KEYSPACE};\n"
-                f"SELECT movie_title, release_year, rating, username, liked, timestamp, review_content\n"
+                f"SELECT created_at, rating, review_oid, user_oid, liked\n"
                 f"FROM movie_review_history\n"
-                f"WHERE movie_title = '{mt}'\n"
-                f"ORDER BY timestamp DESC;"
+                f"WHERE movie_oid = '<movie_oid>';"
             )
         elif query_id == "cassandra_req_6":
-            extra = (" AND " + " AND ".join(ts_clauses)) if ts_clauses else ""
+            liked_clauses = [c.replace("created_at", "liked_at") for c in created_clauses]
+            extra = (" AND " + " AND ".join(liked_clauses)) if liked_clauses else ""
             cql = (
+                f"-- 1) Resolve username='{effective_username}' -> user_oid in MongoDB\n"
+                f"-- 2) Slice user_liked_reviews; batch-hydrate review/owner/movie OIDs from MongoDB\n"
                 f"USE {CASSANDRA_KEYSPACE};\n"
-                f"SELECT username, review_owner, review_rating, liked, movie_title, timestamp\n"
+                f"SELECT liked_at, review_oid, review_owner_oid, movie_oid\n"
                 f"FROM user_liked_reviews\n"
-                f"WHERE username = '{effective_username}'{extra}\n"
-                f"ORDER BY timestamp DESC;"
+                f"WHERE user_oid = '<user_oid>'{extra};"
             )
         elif query_id == "cassandra_req_7":
-            extra = (" AND " + " AND ".join(ts_clauses)) if ts_clauses else ""
+            ev_clauses = [c.replace("created_at", "event_at") for c in created_clauses]
+            extra = (" AND " + " AND ".join(ev_clauses)) if ev_clauses else ""
             cql = (
+                f"-- 1) Resolve username='{effective_username}' -> user_oid in MongoDB\n"
+                f"-- 2) Slice user_list_activity; batch-hydrate movie_oid & list stats from MongoDB\n"
                 f"USE {CASSANDRA_KEYSPACE};\n"
-                f"SELECT username, action, content, list_name, timestamp, film_count, list_owner, likes\n"
+                f"SELECT event_at, action, list_name, movie_oid, list_owner_oid\n"
                 f"FROM user_list_activity\n"
-                f"WHERE username = '{effective_username}'{extra}\n"
-                f"ORDER BY timestamp DESC;"
+                f"WHERE user_oid = '<user_oid>'{extra};"
             )
         else:
-            extra = (" AND " + " AND ".join(ts_clauses)) if ts_clauses else ""
+            fol_clauses = [c.replace("created_at", "followed_at") for c in created_clauses]
+            extra = (" AND " + " AND ".join(fol_clauses)) if fol_clauses else ""
             cql = (
+                f"-- 1) Resolve username='{effective_username}' -> user_oid in MongoDB\n"
+                f"-- 2) Slice user_followed_accounts; batch-hydrate target_user_oid from MongoDB\n"
                 f"USE {CASSANDRA_KEYSPACE};\n"
-                f"SELECT username, followed_username, followers_count, timestamp\n"
+                f"SELECT followed_at, target_user_oid\n"
                 f"FROM user_followed_accounts\n"
-                f"WHERE username = '{effective_username}'{extra}\n"
-                f"ORDER BY timestamp DESC;"
+                f"WHERE user_oid = '<user_oid>'{extra};"
             )
 
         cql_exec = cql.split("\n", 1)[1] if cql.startswith("USE ") else cql
@@ -571,104 +626,175 @@ def build_exact_query_snippets(
     min_r = _parse_float(params.get("min_rating"), 4.0)
 
     dql_map = {
-        "dgraph_req_1": f"""{{
-  q(func: eq(title, "{fav_movie}")) {{
-    title
-    ~reviewed {{
-      ~liked_review (orderdesc: followers_count, first: 10) {{
-        username
-        followers_count
-        views_count
+        "dgraph_req_1": f"""# 1) Resolve username='{effective_username}' & movie='{fav_movie}' -> mongo_id in MongoDB
+# 2) Graph traversal in Dgraph (returns User mongo_ids)
+# 3) Batch-hydrate users from MongoDB via _id $in
+{{
+  me as var(func: eq(mongo_id, "<user_oid>"))
+  movie as var(func: eq(mongo_id, "<movie_oid>"))
+  var(func: uid(me)) {{
+    friends_with {{ current_friends as uid }}
+    wrote @filter(uid_in(review_of, uid(movie))) {{
+      likers as ~liked_review
+    }}
+  }}
+  result(func: uid(likers)) @filter(NOT uid(me) AND NOT uid(current_friends)) {{
+    mongo_id
+    followers: count(~friends_with)
+    views_count: count(watched)
+  }}
+}}""",
+        "dgraph_req_2": f"""# 1) Resolve username='{effective_username}' -> user_oid in MongoDB
+# 2) Graph traversal in Dgraph (returns Movie mongo_ids + friends_rating)
+# 3) Batch-hydrate movies from MongoDB via _id $in
+{{
+  me as var(func: eq(mongo_id, "<user_oid>"))
+  result(func: uid(me)) {{
+    friends_with {{
+      recent: watched @facets(ge(watched_at, "<7d_ago>")) {{ uid }}
+      rated @facets(ge(rating, {min_r})) @facets(rating) {{
+        uid
+        mongo_id
       }}
     }}
   }}
 }}""",
-        "dgraph_req_2": f"""{{
-  q(func: eq(username, "{effective_username}")) {{
-    follows {{
-      username
-      watched @facets(ge(rating, {min_r})) {{
-        title
-        release_year
-      }}
+        "dgraph_req_3": f"""# 1) Resolve username='{effective_username}' & movie='{sel_movie}' -> mongo_ids
+# 2) 2-hop Genre traversal in Dgraph (list='{list_name}')
+# 3) Batch-hydrate top-10 movies from MongoDB via _id $in
+{{
+  var(func: eq(mongo_id, "<user_oid>")) {{
+    created_list @filter(eq(list_name, "{list_name.lower()}")) {{
+      inlist as has_movie
     }}
   }}
-}}""",
-        "dgraph_req_3": f"""{{
-  var(func: eq(title, "{sel_movie}")) {{
+  var(func: eq(mongo_id, "<movie_oid>")) @filter(uid(inlist)) {{
     has_genre {{
-      G as uid
+      target_genres as uid
+      ~has_genre @filter(NOT uid(inlist)) {{ cand as uid }}
     }}
   }}
-  q(func: uid(G)) {{
-    name
-    ~has_genre (orderdesc: impact_score, first: 10) {{
-      title
-      release_year
-      impact_score
+  result(func: uid(cand), orderdesc: impact_score, first: 10) {{
+    mongo_id
+    impact_score
+    matched_genres: has_genre @filter(uid(target_genres)) {{ genre_name }}
+  }}
+}}""",
+        "dgraph_req_4": f"""# 1) Resolve username='{effective_username}' -> user_oid in MongoDB
+# 2) Director + friends_liked intersection in Dgraph (top 5 by impact_score)
+# 3) Batch-hydrate movies & directors from MongoDB via _id $in
+{{
+  me as var(func: eq(mongo_id, "<user_oid>"))
+  var(func: uid(me)) {{
+    watched {{ seen as uid }}
+    liked_movie {{ ~directed {{ liked_dirs as uid }} }}
+    friends_with {{ liked_movie {{ friends_liked as uid }} }}
+  }}
+  var(func: uid(liked_dirs)) {{
+    directed @filter(uid(friends_liked) AND NOT uid(seen)) {{ cand as uid }}
+  }}
+  result(func: uid(cand), orderdesc: impact_score, first: 5) {{
+    mongo_id
+    impact_score
+    directors: ~directed @filter(uid(liked_dirs)) {{ mongo_id }}
+  }}
+}}""",
+        "dgraph_req_5": f"""# 1) Resolve username='{effective_username}' -> user_oid in MongoDB
+# 2) Actor expansion from liked movies excluding watched (top 5 by impact_score)
+# 3) Batch-hydrate movies & actors from MongoDB via _id $in
+{{
+  me as var(func: eq(mongo_id, "<user_oid>"))
+  var(func: uid(me)) {{
+    watched {{ seen as uid }}
+    liked_movie {{ liked as uid }}
+  }}
+  var(func: uid(liked)) {{ ~acted_in {{ actors as uid }} }}
+  var(func: uid(actors)) {{
+    acted_in @filter(NOT uid(seen)) {{ cand as uid }}
+  }}
+  result(func: uid(cand), orderdesc: impact_score, first: 5) {{
+    mongo_id
+    impact_score
+    shared: ~acted_in @filter(uid(actors)) {{
+      mongo_id
+      from_liked: acted_in @filter(uid(liked)) {{ mongo_id }}
     }}
   }}
 }}""",
-        "dgraph_req_4": f"""{{
-  q(func: eq(username, "{effective_username}")) {{
-    likes {{
-      directed_by {{
-        D as uid
+        "dgraph_req_6": f"""# 1) Resolve username='{effective_username}' -> user_oid in MongoDB
+# 2) Co-rating traversal in Dgraph (rating >= {min_r})
+# 3) Batch-hydrate users from MongoDB via _id $in
+{{
+  me as var(func: eq(mongo_id, "<user_oid>"))
+  var(func: uid(me)) {{
+    rated @facets(ge(rating, {min_r})) {{ mine as uid }}
+    friends_with {{ current_friends as uid }}
+  }}
+  var(func: uid(mine)) {{
+    cand as ~rated @filter(NOT uid(me) AND NOT uid(current_friends))
+  }}
+  result(func: uid(cand)) {{
+    mongo_id
+    followers: count(~friends_with)
+    views_count: count(watched)
+    shared: rated @filter(uid(mine)) @facets(ge(rating, {min_r})) {{ uid }}
+  }}
+}}""",
+        "dgraph_req_7": f"""# 1) Resolve username='{effective_username}' -> user_oid in MongoDB
+# 2) Scan ALL user lists (deduplicated) for unwatched movies liked by friends
+# 3) Batch-hydrate movies, friends & reviews from MongoDB via _id $in
+{{
+  me as var(func: eq(mongo_id, "<user_oid>"))
+  var(func: uid(me)) {{
+    created_list {{
+      has_movie {{ list_movies as uid }}
+    }}
+    watched {{ seen as uid }}
+  }}
+  my_lists(func: uid(me)) {{
+    created_list {{
+      list_name
+      has_movie @filter(NOT uid(seen)) {{
+        mongo_id
       }}
     }}
-    follows {{
-      likes @filter(uid_in(directed_by, uid(D))) (orderdesc: impact_score, first: 5) {{
-        title
-        release_year
+  }}
+  result(func: uid(me)) {{
+    friends_with {{
+      mongo_id
+      liked_movie @filter(uid(list_movies) AND NOT uid(seen)) @facets(liked_at) {{
+        uid
+        mongo_id
         impact_score
       }}
     }}
   }}
 }}""",
-        "dgraph_req_5": f"""{{
-  q(func: eq(username, "{effective_username}")) {{
-    likes {{
-      starring {{
-        name
-        ~starring (orderdesc: impact_score, first: 5) {{
-          title
-          release_year
-          impact_score
-        }}
-      }}
-    }}
+        "dgraph_req_8": f"""# 1) Resolve username='{effective_username}' -> user_oid in MongoDB
+# 2) Top movie liked in last 7d -> Actor ∩ Director intersection
+# 3) Batch-hydrate movies, actors & directors from MongoDB via _id $in
+{{
+  me as var(func: eq(mongo_id, "<user_oid>"))
+  var(func: uid(me)) {{
+    watched {{ seen as uid }}
+    liked_movie @facets(ge(liked_at, "<7d_ago>")) {{ recent_likes as uid }}
   }}
-}}""",
-        "dgraph_req_6": f"""{{
-  q(func: eq(username, "{effective_username}")) {{
-    rated @facets(ge(rating, {min_r})) {{
-      title
-      ~rated @facets(ge(rating, {min_r})) {{
-        username
-        followers_count
-        views_count
-      }}
-    }}
+  top as var(func: uid(recent_likes), orderdesc: impact_score, first: 1)
+  var(func: uid(top)) {{
+    ~directed {{ dirs as uid }}
+    ~acted_in {{ acts as uid }}
   }}
-}}""",
-        "dgraph_req_7": f"""{{
-  q(func: eq(username, "{effective_username}")) {{
-    lists @filter(eq(list_name, "{list_name}")) {{
-      contains_movie (orderdesc: impact_score) {{
-        title
-        release_year
-        duration_minutes
-        avg_rating
-      }}
-    }}
+  var(func: uid(dirs)) {{
+    directed @filter(NOT uid(top) AND NOT uid(seen)) {{ dir_movies as uid }}
   }}
-}}""",
-        "dgraph_req_8": f"""{{
-  q(func: eq(username, "{effective_username}")) {{
-    likes {{
-      starring {{ name }}
-      directed_by {{ name }}
-    }}
+  var(func: uid(acts)) {{
+    acted_in @filter(uid(dir_movies)) {{ cand as uid }}
+  }}
+  result(func: uid(cand), orderdesc: impact_score, first: 5) {{
+    mongo_id
+    impact_score
+    actors: ~acted_in @filter(uid(acts)) {{ mongo_id }}
+    directors: ~directed @filter(uid(dirs)) {{ mongo_id }}
   }}
 }}""",
     }
