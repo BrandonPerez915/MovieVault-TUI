@@ -41,12 +41,14 @@ class UserCard(Vertical, can_focus=True):
         watched_count: int = 0,
         lists_count: int = 0,
         followers_count: int = 0,
+        subtitle: str = "",
         id: str | None = None,
     ) -> None:
+        cls = "movie-card user-card movie-card-activity" if subtitle else "movie-card user-card"
         super().__init__(
             id=id,
             name=username,
-            classes="movie-card user-card",
+            classes=cls,
         )
         self.username = username
         self.avatar_url = avatar_url
@@ -54,6 +56,7 @@ class UserCard(Vertical, can_focus=True):
         self.watched_count = watched_count
         self.lists_count = lists_count
         self.followers_count = followers_count
+        self._subtitle = subtitle
 
     def compose(self) -> ComposeResult:
         yield PosterImage(
@@ -73,6 +76,8 @@ class UserCard(Vertical, can_focus=True):
             f"[bold #58a6ff]{self.reviews_count} rev[/] [dim]• {self.followers_count} fol[/]",
             classes="card-caption",
         )
+        if self._subtitle:
+            yield Static(self._subtitle, classes="card-activity-meta")
 
     def action_select_card(self) -> None:
         self.post_message(self.Selected(card=self, username=self.username))

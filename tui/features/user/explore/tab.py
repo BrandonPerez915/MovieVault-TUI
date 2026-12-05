@@ -9,7 +9,7 @@ from textual import events, on, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import Button, Input, Label, ListItem, ListView, Select, TabPane
+from textual.widgets import Button, Input, Label, ListItem, ListView, Select, Static, TabPane
 from textual.worker import get_current_worker
 
 from databases.mongodb import MongoConnection
@@ -295,6 +295,16 @@ class HomeExploreMixin(Screen):
             ("min_rating", "director"),
             ("min_rating", "max_rating"),
         }
+        pair_hints = {
+            ("start_date", "end_date"): "Leave both empty to ignore (default: last 30 days, YYYY-MM-DD)",
+            ("min_rating", "max_rating"): "Leave both empty to ignore (show all ratings 0.0 - 5.0)",
+        }
+        single_hints = {
+            "genre": "Leave empty to ignore (show all watched movies)",
+            "movie_title": "Exact movie title (ignored when My List Activity is selected)",
+            "history_type": "Choose which type of activity history to query",
+        }
+
         visible_params = [p for p in spec.params if p.name not in ("page", "username")]
         idx = 0
         while idx < len(visible_params):
@@ -321,18 +331,37 @@ class HomeExploreMixin(Screen):
                             classes=f"query-field-input {input_class}",
                         )
                     )
+                if input_class == "diary-field-input":
+                    hint = pair_hints.get((p.name, end_p.name))
+                    if hint:
+                        container.mount(Static(f"[dim]{hint}[/]", classes="field-hint"))
                 idx += 2
                 continue
 
             container.mount(Label(f"{p.label}:", classes="field-label"))
-            container.mount(
-                Input(
-                    value=p.default,
-                    placeholder=p.placeholder,
-                    name=p.name,
-                    classes=f"query-field-input {input_class}",
+            if p.options:
+                container.mount(
+                    Select(
+                        p.options,
+                        value=p.default or p.options[0][1],
+                        allow_blank=False,
+                        name=p.name,
+                        classes=f"query-field-input {input_class}",
+                    )
                 )
-            )
+            else:
+                container.mount(
+                    Input(
+                        value=p.default,
+                        placeholder=p.placeholder,
+                        name=p.name,
+                        classes=f"query-field-input {input_class}",
+                    )
+                )
+            if input_class == "diary-field-input":
+                hint = single_hints.get(p.name)
+                if hint:
+                    container.mount(Static(f"[dim]{hint}[/]", classes="field-hint"))
             idx += 1
 
     def _collect_query_params(
@@ -347,6 +376,11 @@ class HomeExploreMixin(Screen):
             if isinstance(inp, Input) and inp.name:
                 val = inp.value.strip()
                 if not val and defaults.get(inp.name):
+                    val = defaults[inp.name]
+                params[inp.name] = val
+            elif isinstance(inp, Select) and inp.name:
+                val = str(inp.value)
+                if (not val or val == "Select.BLANK") and defaults.get(inp.name):
                     val = defaults[inp.name]
                 params[inp.name] = val
         return params

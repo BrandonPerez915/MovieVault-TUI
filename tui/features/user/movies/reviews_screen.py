@@ -118,19 +118,50 @@ class ReviewsScreen(Screen):
 
         session = AuthService().current_session
         cur_user = session.username if session else ""
+        existing_user_review: Optional[Dict[str, Any]] = None
         if cur_user:
             m_status = ProfileService().get_user_movie_status(
                 cur_user, self._movie_title
             )
+            existing_user_review = m_status.get("existing_review")
             new_btn = self.query_one("#btn-rev-new", Button)
-            if m_status.get("existing_review"):
-                new_btn.label = "Edit Review"
-                new_btn.variant = "warning"
+            if existing_user_review:
+                # Edit Review now lives inside the user's own review card
+                new_btn.display = False
             else:
+                new_btn.display = True
                 new_btn.label = "Write Review"
                 new_btn.variant = "success"
 
-        if not rows:
+        # Pin the current user's own review first on page 1
+        display_rows = list(rows)
+        if cur_user:
+            own_rows = [
+                r for r in display_rows
+                if str(r.get("username") or "").lower() == cur_user.lower()
+            ]
+            other_rows = [
+                r for r in display_rows
+                if str(r.get("username") or "").lower() != cur_user.lower()
+            ]
+            if not own_rows and self._page == 1 and existing_user_review:
+                # Include user's review at the top if it matches the optional keyword filter
+                rev_content = str(existing_user_review.get("content") or "")
+                if not self._keywords or self._keywords.lower() in rev_content.lower():
+                    own_rows = [
+                        {
+                            "username": cur_user,
+                            "rating": float(existing_user_review.get("rating") or 0.0),
+                            "likes": int(existing_user_review.get("likes") or 0),
+                            "comments_count": 0,
+                            "created_at": "",
+                            "content": rev_content,
+                            "_liked_by": list(existing_user_review.get("liked_by") or []),
+                        }
+                    ]
+            display_rows = own_rows + other_rows
+
+        if not display_rows:
             state.show_empty(
                 f"No reviews registered for '{self._movie_title}' with that filter.",
                 "Be the first to share your thoughts by pressing 'Write Review' (Ctrl+N).",
@@ -141,7 +172,7 @@ class ReviewsScreen(Screen):
             self._cards_per_row = per_row
             cards: List[Vertical] = []
 
-            for r in rows:
+            for r in display_rows:
                 uname = r.get("username", "anonymous")
                 rating = float(r.get("rating") or 0.0)
                 likes = int(r.get("likes") or 0)
@@ -150,11 +181,29 @@ class ReviewsScreen(Screen):
                 content = r.get("content", "")
                 liked_by = {str(u).lower() for u in (r.get("_liked_by") or [])}
                 user_liked = bool(cur_user and cur_user.lower() in liked_by)
+                is_own = bool(cur_user and str(uname).lower() == cur_user.lower())
+
+                action_buttons: List[Button] = [
+                    Button(
+                        f"Liked ({likes})" if user_liked else f"Like ({likes})",
+                        variant="error" if user_liked else "default",
+                        name=uname,
+                        classes="btn-like-inline",
+                    )
+                ]
+                if is_own:
+                    action_buttons.append(
+                        Button(
+                            "✎ Edit Review",
+                            variant="warning",
+                            classes="btn-edit-review-inline",
+                        )
+                    )
 
                 card = Vertical(
                     Horizontal(
                         Button(
-                            f"@{uname}",
+                            "You" if is_own else f"@{uname}",
                             name=uname,
                             classes="review-movie-title-link btn-open-author-profile",
                         ),
@@ -167,12 +216,7 @@ class ReviewsScreen(Screen):
                     ),
                     Static(content, classes="review-item-body"),
                     Horizontal(
-                        Button(
-                            f"Liked ({likes})" if user_liked else f"Like ({likes})",
-                            variant="error" if user_liked else "default",
-                            name=uname,
-                            classes="btn-like-inline",
-                        ),
+                        *action_buttons,
                         classes="review-card-actions",
                     ),
                     classes="review-item-card",
@@ -237,6 +281,10 @@ class ReviewsScreen(Screen):
             self._load_reviews(page=self._page)
         else:
             state.show_error(msg)
+
+    @on(Button.Pressed, ".btn-edit-review-inline")
+    def _on_edit_review_inline(self) -> None:
+        self.action_write_review()
 
     @on(Button.Pressed, ".btn-open-author-profile")
     def _on_open_author_profile(self, event: Button.Pressed) -> None:

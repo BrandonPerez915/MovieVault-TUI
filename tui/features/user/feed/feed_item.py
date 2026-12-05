@@ -17,6 +17,7 @@ from textual.events import Click
 from textual.message import Message
 from textual.widgets import Button, Static
 
+from services.user.AuthService import AuthService
 from tui.shared.widgets.poster import PosterImage
 
 
@@ -106,9 +107,12 @@ class FeedItemCard(Vertical):
                 classes="feed-avatar",
             )
             with Vertical(classes="feed-header-meta"):
+                session = AuthService().current_session
+                cur_user = session.username if session else ""
+                is_own = bool(cur_user and self.username.lower() == cur_user.lower())
                 with Horizontal(classes="feed-item-header"):
                     yield Button(
-                        f"@{self.username}",
+                        "You" if is_own else f"@{self.username}",
                         name=self.username,
                         classes="review-movie-title-link feed-user-link",
                     )

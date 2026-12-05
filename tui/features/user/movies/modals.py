@@ -39,7 +39,7 @@ RATING_OPTIONS = [
 
 
 class ReviewMovieModal(BaseModal[Optional[str]]):
-    """Letterboxd-style modal to log a watched movie and publish its review."""
+    """Streamlined modal to publish or edit a review for the current movie."""
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel", show=True),
@@ -48,53 +48,32 @@ class ReviewMovieModal(BaseModal[Optional[str]]):
     def __init__(self, movie_title: str = "", release_year: int = 2024) -> None:
         super().__init__()
         self._initial_title = (movie_title or "").strip()
-        self._initial_year = str(release_year) if release_year else "2024"
+        self._initial_year = int(release_year) if release_year else 2024
         self._is_editing = False
-        self._existing_liked = True
+        self._existing_liked = False
         self._existing_viewed_on = "Streaming"
 
     def compose(self) -> ComposeResult:
+        movie_label = (
+            f" for [bold #79c0ff]{self._initial_title}[/] [dim]({self._initial_year})[/]"
+            if self._initial_title
+            else ""
+        )
         with Vertical(id="review-modal-card", classes="modal-card"):
             yield Static(
-                "[bold #3fb950]✍ LOG MOVIE AND PUBLISH REVIEW (Ctrl+N)[/]\n"
-                "[dim]Share your rating, viewing platform, and review content.[/]",
+                f"[bold #3fb950]✍ REVIEW MOVIE[/]\n"
+                f"[dim]Share your rating and thoughts{movie_label}.[/]",
                 id="rev-modal-header",
             )
             yield Static("", id="review-modal-feedback", classes="modal-feedback")
 
-            with Vertical(id="rev-title-group"):
-                yield Label("Movie title:")
-                yield Input(
-                    placeholder="e.g. Inception",
-                    value=self._initial_title,
-                    id="rev-movie-title",
-                )
-
-            with Horizontal(classes="modal-row"):
-                with Vertical(id="rev-year-col", classes="modal-col"):
-                    yield Label("Release year:")
-                    yield Input(
-                        placeholder="e.g. 2010",
-                        value=self._initial_year,
-                        id="rev-release-year",
-                    )
-                with Vertical(id="rev-rating-col", classes="modal-col"):
-                    yield Label("Rating:")
-                    yield Select(
-                        RATING_OPTIONS,
-                        value="4.5",
-                        allow_blank=False,
-                        id="rev-rating-select",
-                    )
-                with Vertical(id="rev-viewed-col", classes="modal-col"):
-                    yield Label("Viewing medium:")
-                    yield Input(
-                        placeholder="e.g. Cinema, Netflix, MUBI",
-                        value="Streaming",
-                        id="rev-viewed-on",
-                    )
-
-            yield Checkbox("♥ Liked this film", value=True, id="rev-liked")
+            yield Label("Rating:")
+            yield Select(
+                RATING_OPTIONS,
+                value="4.5",
+                allow_blank=False,
+                id="rev-rating-select",
+            )
 
             yield Label("Your review:")
             yield TextArea("", id="rev-content-area")
@@ -106,13 +85,7 @@ class ReviewMovieModal(BaseModal[Optional[str]]):
     def on_mount(self) -> None:
         if self._initial_title:
             self._load_existing_review_if_any(self._initial_title, replace_text=True)
-            self.query_one("#rev-content-area", TextArea).focus()
-        else:
-            self.query_one("#rev-movie-title", Input).focus()
-
-    @on(Input.Changed, "#rev-movie-title")
-    def _on_title_changed(self, event: Input.Changed) -> None:
-        self._load_existing_review_if_any(event.value, replace_text=False)
+        self.query_one("#rev-content-area", TextArea).focus()
 
     def _load_existing_review_if_any(self, movie_title: str, replace_text: bool = False) -> None:
         session = AuthService().current_session
@@ -124,42 +97,29 @@ class ReviewMovieModal(BaseModal[Optional[str]]):
 
         status = ProfileService().get_user_movie_status(session.username, clean_title)
         existing = status.get("existing_review")
-        title_group = self.query_one("#rev-title-group", Vertical)
-        year_col = self.query_one("#rev-year-col", Vertical)
-        viewed_col = self.query_one("#rev-viewed-col", Vertical)
-        liked_cb = self.query_one("#rev-liked", Checkbox)
+        self._existing_liked = bool(status.get("liked", False))
+        self._existing_viewed_on = str(status.get("viewed_on") or "Streaming")
 
         if existing:
             self._is_editing = True
-            self._existing_liked = bool(status.get("liked", True))
-            self._existing_viewed_on = str(existing.get("viewed_on") or "Streaming")
             header.update(
-                "[bold #f0883e]EDIT YOUR EXISTING REVIEW[/]\n"
-                "[dim]You already reviewed this movie (1 review per movie allowed). Modify it below:[/]"
+                f"[bold #f0883e]✎ EDIT YOUR REVIEW[/]\n"
+                f"[dim]Updating your review for [bold #79c0ff]{clean_title}[/]:[/]"
             )
             save_btn.label = "Update Review"
-            title_group.display = False
-            year_col.display = False
-            viewed_col.display = False
-            liked_cb.display = False
 
             rating_str = f"{float(existing.get('rating') or 4.5):.1f}"
             valid_ratings = {val for _, val in RATING_OPTIONS}
             if rating_str in valid_ratings:
                 self.query_one("#rev-rating-select", Select).value = rating_str
-            liked_cb.value = self._existing_liked
             area = self.query_one("#rev-content-area", TextArea)
             if replace_text or not area.text.strip():
                 area.load_text(str(existing.get("content") or ""))
         else:
             self._is_editing = False
-            title_group.display = True
-            year_col.display = True
-            viewed_col.display = True
-            liked_cb.display = True
             header.update(
-                "[bold #3fb950]✍ LOG MOVIE AND PUBLISH REVIEW (Ctrl+N)[/]\n"
-                "[dim]Share your rating, viewing platform, and review content.[/]"
+                f"[bold #3fb950]✍ REVIEW MOVIE[/]\n"
+                f"[dim]Share your rating and thoughts for [bold #79c0ff]{clean_title}[/]:[/]"
             )
             save_btn.label = "Publish Review"
 
@@ -177,17 +137,8 @@ class ReviewMovieModal(BaseModal[Optional[str]]):
             show_error_toast(self, msg)
             return
 
-        title = (self._initial_title or self.query_one("#rev-movie-title", Input).value) if self._is_editing else self.query_one("#rev-movie-title", Input).value
-        year_str = self._initial_year if self._is_editing else self.query_one("#rev-release-year", Input).value
         rating_val = str(self.query_one("#rev-rating-select", Select).value)
-        viewed_on = self._existing_viewed_on if self._is_editing else self.query_one("#rev-viewed-on", Input).value
-        liked = self._existing_liked if self._is_editing else self.query_one("#rev-liked", Checkbox).value
         content = self.query_one("#rev-content-area", TextArea).text
-
-        try:
-            release_year = int(year_str.strip())
-        except ValueError:
-            release_year = 2024
 
         try:
             rating = float(rating_val)
@@ -196,12 +147,12 @@ class ReviewMovieModal(BaseModal[Optional[str]]):
 
         ok, msg = ActionService().create_review(
             user=session,
-            movie_title=title,
-            release_year=release_year,
+            movie_title=self._initial_title,
+            release_year=self._initial_year,
             rating=rating,
             content=content,
-            liked=liked,
-            viewed_on=viewed_on,
+            liked=self._existing_liked,
+            viewed_on=self._existing_viewed_on,
         )
         if ok:
             self.dismiss(msg)
@@ -214,7 +165,6 @@ class ReviewMovieModal(BaseModal[Optional[str]]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
-
 
 
 class SearchReviewsModal(BaseModal[Optional[str]]):
@@ -276,4 +226,103 @@ class SearchReviewsModal(BaseModal[Optional[str]]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+WATCH_PLATFORM_OPTIONS = [
+    ("Netflix", "Netflix"),
+    ("HBO Max", "HBO Max"),
+    ("Disney+", "Disney+"),
+    ("Prime Video", "Prime Video"),
+    ("Apple TV+", "Apple TV+"),
+    ("MUBI", "MUBI"),
+    ("Movie Theater", "Movie Theater"),
+    ("IMAX", "IMAX"),
+    ("Blu-ray / DVD", "Blu-ray / DVD"),
+    ("Streaming", "Streaming"),
+    ("Other (specify)...", "__other__"),
+]
+
+
+class WatchPlatformModal(BaseModal[Optional[str]]):
+    """Small modal asking where the user watched the movie before logging it."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=True),
+    ]
+
+    def __init__(self, movie_title: str = "") -> None:
+        super().__init__()
+        self._movie_title = (movie_title or "").strip()
+
+    def compose(self) -> ComposeResult:
+        title_part = f" [bold #79c0ff]{self._movie_title}[/]" if self._movie_title else ""
+        with Vertical(id="watch-platform-modal-card", classes="modal-card"):
+            yield Static(
+                f"[bold #3fb950]✓ MARK AS WATCHED[/]\n"
+                f"[dim]Where did you watch{title_part}?[/]"
+            )
+            yield Static("", id="watch-platform-feedback", classes="modal-feedback")
+            yield Label("Platform / Venue:")
+            yield Select(
+                WATCH_PLATFORM_OPTIONS,
+                value="Netflix",
+                allow_blank=False,
+                id="sel-watch-platform",
+            )
+            yield Input(
+                placeholder="e.g. Cineteca, Crunchyroll, Paramount+...",
+                id="inp-watch-platform-custom",
+            )
+            with Horizontal(classes="modal-buttons"):
+                yield Button(
+                    "✓ Confirm",
+                    variant="success",
+                    id="btn-confirm-watch-platform",
+                )
+                yield Button(
+                    "Cancel [Esc]",
+                    variant="default",
+                    id="btn-cancel-watch-platform",
+                )
+
+    def on_mount(self) -> None:
+        self.query_one("#inp-watch-platform-custom", Input).display = False
+        self.query_one("#sel-watch-platform", Select).focus()
+
+    @on(Select.Changed, "#sel-watch-platform")
+    def _on_platform_changed(self, event: Select.Changed) -> None:
+        custom_inp = self.query_one("#inp-watch-platform-custom", Input)
+        is_other = str(event.value) == "__other__"
+        custom_inp.display = is_other
+        if is_other:
+            custom_inp.focus()
+
+    @on(Button.Pressed, "#btn-cancel-watch-platform")
+    def _on_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-confirm-watch-platform")
+    def _on_confirm(self) -> None:
+        self._submit()
+
+    @on(Input.Submitted, "#inp-watch-platform-custom")
+    def _on_custom_submit(self) -> None:
+        self._submit()
+
+    def _submit(self) -> None:
+        val = str(self.query_one("#sel-watch-platform", Select).value)
+        if val == "__other__":
+            custom = self.query_one("#inp-watch-platform-custom", Input).value.strip()
+            if not custom:
+                self.query_one("#watch-platform-feedback", Static).update(
+                    "[bold #f85149]Please enter a platform or venue name.[/]"
+                )
+                return
+            self.dismiss(custom)
+            return
+        self.dismiss(val)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
 

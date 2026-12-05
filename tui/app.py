@@ -16,8 +16,8 @@ from textual.app import App
 from textual.binding import Binding
 
 from databases import is_mongodb_reachable
-from databases.cassandra import CassandraConnection
-from databases.dgraph import DgraphConnection
+from databases.cassandra import CassandraConnection, CassandraSyncService
+from databases.dgraph import DgraphConnection, DgraphSyncService
 from databases.mongodb import MongoConnection
 from services.logger import log_info
 from services.user.AuthService import AuthService
@@ -80,8 +80,37 @@ class MovieVaultApp(App):
     @staticmethod
     def _init_secondary_databases() -> None:
         """Attempts one-time startup connections for Cassandra and Dgraph."""
-        for conn_cls in (CassandraConnection, DgraphConnection):
-            try:
-                conn_cls()
-            except Exception:
-                pass
+        try:
+            cass = CassandraConnection()
+            if cass.initialized and cass.session is not None:
+                csync = CassandraSyncService()
+                csync.ensure_schema(cass.session)
+                from config import CASSANDRA_KEYSPACE
+                row = cass.session.execute(
+                    f"SELECT user_oid FROM {CASSANDRA_KEYSPACE}.user_watch_history LIMIT 1"
+                ).one()
+                if row is None:
+                    mongo = MongoConnection()
+                    if mongo.initialized and mongo.database is not None:
+                        csync.sync_from_mongodb(mongo.database, session=cass.session)
+        except Exception:
+            pass
+        try:
+            dg = DgraphConnection()
+            if dg.initialized and dg.client is not None:
+                sync = DgraphSyncService()
+                sync.ensure_schema(dg.client)
+                # Bootstrap graph projection once if Dgraph has no User nodes yet
+                txn = dg.client.txn(read_only=True)
+                try:
+                    import json as _json
+                    res = txn.query("{ q(func: type(User), first: 1) { uid } }")
+                    has_users = bool(_json.loads(res.json).get("q"))
+                finally:
+                    txn.discard()
+                if not has_users:
+                    mongo = MongoConnection()
+                    if mongo.initialized and mongo.database is not None:
+                        sync.sync_from_mongodb(mongo.database, client=dg.client)
+        except Exception:
+            pass

@@ -54,11 +54,17 @@ class MovieCard(Vertical, can_focus=True):
         movie: MovieSummary,
         id: str | None = None,
         removable: bool = False,
+        subtitle: str = "",
     ) -> None:
-        classes = "movie-card movie-card-removable" if removable else "movie-card"
-        super().__init__(id=id, classes=classes)
+        cls_parts = ["movie-card"]
+        if removable:
+            cls_parts.append("movie-card-removable")
+        if subtitle:
+            cls_parts.append("movie-card-activity")
+        super().__init__(id=id, classes=" ".join(cls_parts))
         self.movie = movie
         self._removable = removable
+        self._subtitle = subtitle
 
     def compose(self) -> ComposeResult:
         yield PosterImage(
@@ -81,6 +87,8 @@ class MovieCard(Vertical, can_focus=True):
             f"[dim]{year_str}[/]  [bold #f0883e]{rating_str}[/]",
             classes="card-caption",
         )
+        if self._subtitle:
+            yield Static(self._subtitle, classes="card-activity-meta")
         if self._removable:
             yield Button("✖", variant="error", classes="movie-card-remove-btn")
 

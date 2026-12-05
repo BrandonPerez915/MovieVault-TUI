@@ -20,12 +20,9 @@ SEARCH_MODES = [
 
 DIARY_MODES = [
     ("Recently watched movies", "cassandra_req_1"),
-    ("Watched movies filtered by genre", "cassandra_req_2"),
     ("My published reviews", "cassandra_req_3"),
-    ("My reviews by rating range", "cassandra_req_4"),
-    ("Review history for a movie", "cassandra_req_5"),
+    ("General activity", "cassandra_req_5"),
     ("Liked reviews", "cassandra_req_6"),
-    ("My movie list activity", "cassandra_req_7"),
     ("Followed accounts", "cassandra_req_8"),
 ]
 

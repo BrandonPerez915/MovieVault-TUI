@@ -9,6 +9,7 @@ and cast buttons (opening `PersonScreen`), featured reviews, and
 quick Letterboxd-style actions (Watch, Like, Review/Edit Review, Add to List).
 """
 
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from textual import on, work
@@ -27,7 +28,7 @@ from services.movies.CatalogService import CatalogService, MovieDetail
 from services.user.ProfileService import ProfileService
 from services.query.QueryExecutorService import execute_query
 from tui.features.user.lists.modals import ManageListModal
-from tui.features.user.movies.modals import ReviewMovieModal
+from tui.features.user.movies.modals import ReviewMovieModal, WatchPlatformModal
 from tui.features.user.movies.person_screen import PersonScreen
 from tui.features.user.movies.reviews_screen import ReviewsScreen
 from tui.shared.widgets.toast import show_success_toast
@@ -49,6 +50,7 @@ class MovieDetailScreen(Screen):
         super().__init__()
         self._movie_key = (movie_id_or_title or "").strip()
         self._detail: Optional[MovieDetail] = None
+        self._user_watched: bool = False
         self._top_reviews: List[Dict[str, Any]] = []
         self._dir_offset: int = 0
         self._cast_offset: int = 0
@@ -81,10 +83,12 @@ class MovieDetailScreen(Screen):
                         yield Static("", id="detail-title-banner")
                         yield Static("", id="detail-specs-text")
                         yield Static("", id="detail-synopsis-text")
+                        yield Static("", id="detail-watch-banner")
 
                 with Horizontal(id="movie-hero-actions", classes="detail-section-actions"):
                     yield Button("Like (0)", variant="default", id="btn-detail-like")
                     yield Button("Mark as Watched", variant="default", id="btn-detail-watched")
+                    yield Button("Review Movie", variant="success", id="btn-detail-review")
                     yield Button("＋ Add to List", variant="primary", id="btn-detail-list")
 
             yield Static(
@@ -111,7 +115,6 @@ class MovieDetailScreen(Screen):
                 yield Horizontal(id="detail-reviews-preview", classes="chips-bar")
                 yield Button(">", id="btn-rev-next", classes="carousel-nav-btn review-carousel-nav-btn")
             with Horizontal(id="detail-reviews-actions", classes="detail-section-actions"):
-                yield Button("Review Movie", variant="success", id="btn-detail-review")
                 yield Button("View All Reviews", variant="warning", id="btn-detail-all-reviews")
 
     def on_mount(self) -> None:
@@ -225,8 +228,9 @@ class MovieDetailScreen(Screen):
         )
 
         # Update stateful action buttons (persisted in MongoDB across executions)
+        self._user_watched = bool(user_status.get("watched"))
         watched_btn = self.query_one("#btn-detail-watched", Button)
-        if user_status.get("watched"):
+        if self._user_watched:
             watched_btn.label = "✓ Watched"
             watched_btn.variant = "success"
         else:
@@ -288,6 +292,30 @@ class MovieDetailScreen(Screen):
         self.query_one("#detail-synopsis-text", Static).update(
             f"\n[bold #79c0ff]Synopsis:[/]\n{synopsis}\n"
         )
+
+        watch_banner = self.query_one("#detail-watch-banner", Static)
+        if self._user_watched:
+            watched_at = user_status.get("watched_at")
+            viewed_on = str(user_status.get("viewed_on") or "").strip()
+            parts: List[str] = ["[dim]You watched this movie[/]"]
+            if isinstance(watched_at, datetime):
+                dt_local = (
+                    watched_at.replace(tzinfo=timezone.utc).astimezone()
+                    if watched_at.tzinfo is None
+                    else watched_at.astimezone()
+                )
+                date_str = dt_local.strftime("%d %b %Y").lstrip("0")
+                time_str = dt_local.strftime("%I:%M %p").lstrip("0")
+                parts.append(
+                    f"[dim]on[/] [bold #79c0ff]{date_str}[/] [dim]at[/] [bold #79c0ff]{time_str}[/]"
+                )
+            if viewed_on:
+                parts.append(f"[dim]on[/] [bold #3fb950]{viewed_on}[/]")
+            watch_banner.update(" ".join(parts))
+            watch_banner.display = True
+        else:
+            watch_banner.update("")
+            watch_banner.display = False
 
         self._render_carousels()
 
@@ -398,12 +426,13 @@ class MovieDetailScreen(Screen):
                     content = content[:137] + "..."
                 liked_by = {str(u).lower() for u in (r.get("_liked_by") or [])}
                 user_liked = bool(cur_user and cur_user.lower() in liked_by)
+                is_own = bool(cur_user and author.lower() == cur_user.lower())
 
                 rev_cards.append(
                     Vertical(
                         Horizontal(
                             Button(
-                                f"@{author}",
+                                "You" if is_own else f"@{author}",
                                 name=author,
                                 classes="review-movie-title-link btn-md-author-link",
                             ),
@@ -501,12 +530,29 @@ class MovieDetailScreen(Screen):
             state.show_error("Sign in to mark movies as watched.")
             return
         title = self._detail.title if self._detail else self._movie_key
-        ok, msg = ActionService().mark_movie_watched(session, title)
-        if ok:
-            state.show_success(msg)
-            self._load_movie_worker(self._movie_key)
-        else:
-            state.show_error(msg)
+
+        if self._user_watched:
+            ok, msg = ActionService().mark_movie_watched(session, title)
+            if ok:
+                state.show_success(msg)
+                self._load_movie_worker(self._movie_key)
+            else:
+                state.show_error(msg)
+            return
+
+        def _after_platform(platform: Optional[str]) -> None:
+            if not platform:
+                return
+            ok, msg = ActionService().mark_movie_watched(
+                session, title, viewed_on=platform
+            )
+            if ok:
+                state.show_success(msg)
+                self._load_movie_worker(self._movie_key)
+            else:
+                state.show_error(msg)
+
+        self.app.push_screen(WatchPlatformModal(movie_title=title), _after_platform)
 
     @on(Button.Pressed, "#btn-detail-like")
     def _on_like_movie(self) -> None:

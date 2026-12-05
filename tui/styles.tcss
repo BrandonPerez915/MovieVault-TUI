@@ -188,8 +188,8 @@ AuthScreen {
     height: auto;
 }
 
-/* Modals (UserSwitchModal, ReviewMovieModal, ManageListModal, SocialActionModal, HelpScreen, etc.) */
-UserSwitchModal, ReviewMovieModal, ManageListModal, SocialActionModal, HelpScreen, WrappedModal, EditProfileModal, UploadAvatarModal, FollowListModal, CreateListModal, VisitProfileModal, SearchReviewsModal, ConfirmModal, AddMovieToListModal, AdminEditModal, AdminEntityDetailModal, AdminUserListModal, FeedFiltersModal, HomeFiltersModal, RequirementPickerModal, ExactQueryModal {
+/* Modals (BaseModal and all concrete modal screens) */
+BaseModal, UserSwitchModal, ReviewMovieModal, WatchPlatformModal, ManageListModal, SocialActionModal, HelpScreen, WrappedModal, EditProfileModal, UploadAvatarModal, FollowListModal, CreateListModal, VisitProfileModal, SearchReviewsModal, ConfirmModal, AddMovieToListModal, AdminEditModal, AdminEntityDetailModal, AdminUserListModal, FeedFiltersModal, HomeFiltersModal, RequirementPickerModal, ExactQueryModal {
     align: center middle;
 }
 
@@ -336,6 +336,103 @@ MovieGrid {
 
 .movie-card-removable {
     height: 18;
+}
+
+.movie-card-activity {
+    height: 20;
+}
+
+.card-activity-meta {
+    width: 1fr;
+    height: 3;
+    text-align: center;
+    color: #8b949e;
+}
+
+#query-chart-row {
+    width: 100%;
+    height: auto;
+    min-height: 20;
+    margin: 0 0 1 0;
+}
+
+#query-activity-chart {
+    width: 2fr;
+    height: 20;
+    background: #161b22;
+    border: round #30363d;
+    padding: 0 1;
+}
+
+#query-chart-stats {
+    width: 1fr;
+    min-width: 32;
+    height: auto;
+    min-height: 20;
+    background: #131c2b;
+    border: double #58a6ff;
+    padding: 1 2;
+    margin-left: 1;
+}
+
+#query-movies-grid,
+.query-auto-scroll,
+QueryResultsScreen .movie-grid-container {
+    height: auto;
+    min-height: 22;
+    padding: 1 0;
+}
+
+#query-table-row {
+    width: 100%;
+    height: auto;
+    min-height: 14;
+}
+
+#query-results-table {
+    width: 1fr;
+    height: auto;
+    min-height: 12;
+    max-height: 28;
+}
+
+#query-detail-panel {
+    width: 38;
+    min-width: 32;
+    max-width: 44;
+    height: auto;
+    max-height: 28;
+    background: #161b22;
+    border: round #30363d;
+    padding: 1 2;
+    margin-left: 1;
+}
+
+#query-detail-poster {
+    margin-bottom: 1;
+}
+
+#query-detail-info {
+    width: 100%;
+    height: auto;
+    margin-bottom: 1;
+}
+
+#query-detail-actions {
+    width: 100%;
+    height: auto;
+    layout: horizontal;
+}
+
+#query-detail-actions Button {
+    margin-right: 1;
+}
+
+#detail-watch-banner {
+    margin-top: 1;
+    padding: 0 1;
+    background: #161b22;
+    border-left: thick #3fb950;
 }
 
 .movie-card-remove-btn {
@@ -634,6 +731,16 @@ FeedFiltersModal, HomeFiltersModal, AdminUserListModal {
     margin-bottom: 1;
 }
 
+.field-hint {
+    color: #8b949e;
+    margin: 0 0 1 0;
+}
+
+.review-card-date {
+    color: #8b949e;
+    margin-top: 1;
+}
+
 .form-submit-row {
     height: 3;
     margin-top: 1;
@@ -817,14 +924,14 @@ FeedFiltersModal, HomeFiltersModal, AdminUserListModal {
 .carousel-nav-btn {
     width: 5;
     min-width: 5;
-    height: 16;
+    height: 100%;
     margin: 0 1;
     content-align: center middle;
     text-style: bold;
 }
 
 .review-carousel-nav-btn {
-    height: 9;
+    height: 100%;
 }
 
 .chips-bar {
@@ -906,9 +1013,9 @@ FeedFiltersModal, HomeFiltersModal, AdminUserListModal {
 }
 
 .review-item-card {
-    width: 42;
-    max-width: 42;
-    min-height: 9;
+    width: 48;
+    max-width: 52;
+    min-height: 12;
     height: auto;
     background: #161b22;
     border: round #30363d;
@@ -2184,7 +2291,7 @@ FeedFiltersModal, HomeFiltersModal, AdminUserListModal {
 }
 
 .feed-carousel-nav-btn {
-    height: 22;
+    height: 100%;
 }
 
 .feed-item-card {
@@ -2530,6 +2637,11 @@ ProfileView .movie-grid-scroll {
 
 #follow-list-modal-card {
     border: double #d2a8ff;
+}
+
+#watch-platform-modal-card {
+    width: 60;
+    border: double #3fb950;
 }
 
 #confirm-modal-card {
