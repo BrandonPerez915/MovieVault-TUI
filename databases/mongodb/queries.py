@@ -726,89 +726,50 @@ class MoviesRepository:
                         resolved_name = str(actor_document["name"])
                         match_filter = {"cast.name": resolved_name}
 
-            pipeline = [
-                {"$match": match_filter},
-                {"$sort": {"impact_score": DESCENDING}},
-                {
-                    "$project": {
-                        "title": 1,
-                        "decade": 1,
-                        "genres": 1,
-                        "directors": 1,
-                        "cast": 1,
-                        "rating": 1,
-                        "ratings_count": 1,
-                        "impact_score": {
-                            "$ifNull": [
-                                "$impact_score",
-                                {
-                                    "$multiply": [
-                                        "$rating",
-                                        {"$log10": {"$add": [1, "$ratings_count"]}},
-                                    ]
-                                },
-                            ]
-                        },
-                    }
-                },
-            ]
-
+            pipeline = build_actor_impact_pipeline(resolved_name)
             documents = list(active_database["movies"].aggregate(pipeline))
             if not documents:
                 return MongoQueryResult(rows=[], total=0, source=source)
 
-            is_active = bool(actor_document.get("is_active", True)) if actor_document else True
-            total_movies = len(documents)
-            avg_impact = round(
-                sum(float(d.get("impact_score") or 0.0) for d in documents)
-                / max(1, total_movies),
-                3,
+            agg = documents[0]
+            decade_counter: Counter[int] = Counter(
+                int(d) for d in (agg.get("decades") or []) if d
             )
-
-            decade_counter: Counter[int] = Counter()
-            genre_counter: Counter[str] = Counter()
-            collaborators_counter: Counter[str] = Counter()
-
-            for document in documents:
-                decade = int(document.get("decade") or 0)
-
-                if decade:
-                    decade_counter[decade] += 1
-
-                for genre in document.get("genres") or []:
-                    if genre:
-                        genre_counter[str(genre)] += 1
-
-                for director in document.get("directors") or []:
-                    director_name = (director.get("name") or "").strip()
-
-                    if director_name and director_name.lower() != resolved_name.lower():
-                        collaborators_counter[f"{director_name} (Dir.)"] += 1
-
-                for cast_member in document.get("cast") or []:
-                    cast_member_name = (cast_member.get("name") or "").strip()
-
-                    if cast_member_name and cast_member_name.lower() != resolved_name.lower():
-                        collaborators_counter[cast_member_name] += 1
-
-            decade_str = ", ".join(
-                f"{decade}s: {count}" for decade, count in sorted(decade_counter.items())
+            genre_counter: Counter[str] = Counter(
+                str(g)
+                for sub in (agg.get("genres") or [])
+                for g in (sub or [])
+                if g
             )
-            genre_str = ", ".join(
-                f"{genre}: {count}" for genre, count in genre_counter.most_common(5)
-            )
-            collab_str = ", ".join(
-                f"{name} ({count})" for name, count in collaborators_counter.most_common(5)
-            )
+            collab_counter: Counter[str] = Counter()
+            for sub in agg.get("directors") or []:
+                for d_name in sub or []:
+                    dn = str(d_name or "").strip()
+                    if dn and dn.lower() != resolved_name.lower():
+                        collab_counter[f"{dn} (Dir.)"] += 1
+            for sub in agg.get("cast") or []:
+                for c_name in sub or []:
+                    cn = str(c_name or "").strip()
+                    if cn and cn.lower() != resolved_name.lower():
+                        collab_counter[cn] += 1
 
             row = {
-                "actor_name": resolved_name,
-                "is_active": is_active,
-                "total_movies": total_movies,
-                "impact_score": avg_impact,
-                "decade_distribution": decade_str or "No data",
-                "genre_distribution": genre_str or "No data",
-                "collaborators": collab_str or "No registered collaborators",
+                "actor_name": agg.get("actor_name") or resolved_name,
+                "is_active": bool(agg.get("is_active", True)),
+                "total_movies": int(agg.get("total_movies") or 0),
+                "impact_score": round(float(agg.get("impact_score") or 0.0), 3),
+                "decade_distribution": [
+                    {"decade": dec, "count": cnt}
+                    for dec, cnt in sorted(decade_counter.items())
+                ],
+                "genre_distribution": [
+                    {"genre": g, "count": cnt}
+                    for g, cnt in genre_counter.most_common(5)
+                ],
+                "collaborators": [
+                    {"name": name, "count": cnt}
+                    for name, cnt in collab_counter.most_common(5)
+                ],
             }
             return MongoQueryResult(rows=[row], total=1, source=source)
         except Exception:
@@ -839,139 +800,66 @@ class MoviesRepository:
                 else user
             )
 
-            pipeline = [
-                {"$match": {"owner.username": resolved_user}},
-                {"$sort": {"created_at": ASCENDING}},
-                {
-                    "$lookup": {
-                        "from": "movies",
-                        "localField": "movie.id",
-                        "foreignField": "_id",
-                        "as": "movie_doc",
-                    }
-                },
-            ]
-            reviews = list(active_database["reviews"].aggregate(pipeline))
-            if not reviews:
+            pipeline = build_user_wrapped_pipeline(resolved_user)
+            agg_rows = list(active_database["reviews"].aggregate(pipeline))
+            if not agg_rows:
                 empty_row = {
                     "username": resolved_user,
                     "total_reviews": 0,
                     "total_ratings": 0,
-                    "top_genres": "No activity yet",
-                    "top_actors": "No activity yet",
-                    "top_directors": "No activity yet",
                     "avg_likes_per_review": 0.0,
                     "user_impact_score": 0.0,
+                    "top_genres": [],
+                    "top_actors": [],
+                    "top_directors": [],
                 }
                 return MongoQueryResult(rows=[empty_row], total=1, source="mongodb")
 
-            total_reviews = len(reviews)
-            total_ratings = sum(1 for review in reviews if review.get("rating") is not None)
-            total_likes = sum(int(review.get("likes") or 0) for review in reviews)
-            avg_likes = round(total_likes / max(1, total_reviews), 2)
-
-            genre_counter: Counter[str] = Counter()
-            actor_counter: Counter[str] = Counter()
-            director_counter: Counter[str] = Counter()
-            actor_meta: Dict[str, Dict[str, str]] = {}
-            director_meta: Dict[str, Dict[str, str]] = {}
-
-            for review in reviews:
-                movie_documents = review.get("movie_doc") or []
-
-                if not movie_documents:
-                    movie_title = (review.get("movie") or {}).get("title", "")
-
-                    if movie_title:
-                        exact_rx = {
-                            "$regex": f"^{re.escape(movie_title)}$",
-                            "$options": "i",
-                        }
-                        found = active_database["movies"].find_one(
-                            {"title": movie_title}
-                        )
-                        if not found:
-                            found = active_database["movies"].find_one(
-                                {
-                                    "$text": {"$search": f'"{movie_title}"'},
-                                    "title": exact_rx,
-                                }
-                            )
-                        if not found:
-                            found = active_database["movies"].find_one(
-                                {"title": exact_rx}
-                            )
-
-                        if found:
-                            movie_documents = [found]
-
-                for movie in movie_documents:
-
-                    for genre in movie.get("genres") or []:
-                        if genre:
-                            genre_counter[str(genre)] += 1
-
-                    for actor in (movie.get("cast") or [])[:5]:
-                        actor_name = actor.get("name")
-                        if actor_name:
-                            actor_counter[actor_name] += 1
-                            if actor_name not in actor_meta:
-                                actor_meta[actor_name] = {
-                                    "id": str(actor.get("id") or actor_name),
-                                    "name": actor_name,
-                                    "poster_url": str(actor.get("poster_url") or ""),
-                                }
-
-                    for director in movie.get("directors") or []:
-                        director_name = director.get("name")
-                        if director_name:
-                            director_counter[director_name] += 1
-                            if director_name not in director_meta:
-                                director_meta[director_name] = {
-                                    "id": str(director.get("id") or director_name),
-                                    "name": director_name,
-                                    "poster_url": str(director.get("poster_url") or ""),
-                                }
-
-            # Fill missing actor/director poster_urls from dedicated collections if available
-            top_actor_names = [name for name, _ in actor_counter.most_common(5)]
-            for actor_name in top_actor_names:
-                if not actor_meta[actor_name].get("poster_url"):
-                    adoc = active_database["actors"].find_one({"name": actor_name}, {"poster_url": 1})
-                    if adoc and adoc.get("poster_url"):
-                        actor_meta[actor_name]["poster_url"] = str(adoc["poster_url"])
-
-            top_director_names = [name for name, _ in director_counter.most_common(5)]
-            for director_name in top_director_names:
-                if not director_meta[director_name].get("poster_url"):
-                    ddoc = active_database["directors"].find_one({"name": director_name}, {"poster_url": 1})
-                    if ddoc and ddoc.get("poster_url"):
-                        director_meta[director_name]["poster_url"] = str(ddoc["poster_url"])
-
+            agg = agg_rows[0]
+            total_reviews = int(agg.get("total_reviews") or 0)
+            total_ratings = int(agg.get("total_ratings") or 0)
+            avg_likes = round(float(agg.get("avg_likes_per_review") or 0.0), 2)
             user_impact = round(
                 avg_likes * math.log10(1 + total_reviews) + (total_reviews * 0.5),
                 2,
             )
 
+            genre_counter: Counter[str] = Counter(
+                str(g)
+                for sub in (agg.get("genres") or [])
+                for g in (sub or [])
+                if g
+            )
+            actor_counter: Counter[str] = Counter(
+                str(a)
+                for sub in (agg.get("actors") or [])
+                for a in (sub or [])[:5]
+                if a
+            )
+            director_counter: Counter[str] = Counter(
+                str(d)
+                for sub in (agg.get("directors") or [])
+                for d in (sub or [])
+                if d
+            )
+
             row = {
-                "username": resolved_user,
+                "username": agg.get("username") or resolved_user,
                 "total_reviews": total_reviews,
                 "total_ratings": total_ratings,
-                "top_genres": ", ".join(genre for genre, _ in genre_counter.most_common(3)) or "N/A",
-                "top_actors": ", ".join(actor for actor, _ in actor_counter.most_common(3)) or "N/A",
-                "top_directors": ", ".join(director for director, _ in director_counter.most_common(3)) or "N/A",
                 "avg_likes_per_review": avg_likes,
                 "user_impact_score": user_impact,
-                "_genre_breakdown": [
-                    {"name": g, "count": c} for g, c in genre_counter.most_common(6)
+                "top_genres": [
+                    {"genre": g, "count": cnt}
+                    for g, cnt in genre_counter.most_common(5)
                 ],
-                "_actor_cards": [
-                    {**actor_meta[name], "count": count}
-                    for name, count in actor_counter.most_common(5)
+                "top_actors": [
+                    {"name": a, "count": cnt}
+                    for a, cnt in actor_counter.most_common(5)
                 ],
-                "_director_cards": [
-                    {**director_meta[name], "count": count}
-                    for name, count in director_counter.most_common(5)
+                "top_directors": [
+                    {"name": d, "count": cnt}
+                    for d, cnt in director_counter.most_common(5)
                 ],
             }
             return MongoQueryResult(rows=[row], total=1, source="mongodb")
@@ -1006,6 +894,96 @@ def reviews_by_text_keywords(*args: Any, **kwargs: Any) -> MongoQueryResult:
 
 def by_actor_and_director(*args: Any, **kwargs: Any) -> MongoQueryResult:
     return movies_repository.by_actor_and_director(*args, **kwargs)
+
+
+def build_actor_impact_pipeline(actor_name: str) -> List[Dict[str, Any]]:
+    """
+    Concise MongoDB aggregation pipeline (without $facet) for Requirement 7:
+    groups movies by actor to compute totals, average impact_score, active status,
+    and collects raw decades/genres/directors/cast for lightweight post-processing.
+    """
+    return [
+        {"$match": {"cast.name": actor_name}},
+        {
+            "$group": {
+                "_id": actor_name,
+                "total_movies": {"$sum": 1},
+                "impact_score": {"$avg": "$impact_score"},
+                "decades": {"$push": "$decade"},
+                "genres": {"$push": "$genres"},
+                "directors": {"$push": "$directors.name"},
+                "cast": {"$push": "$cast.name"},
+            }
+        },
+        {
+            "$lookup": {
+                "from": "actors",
+                "localField": "_id",
+                "foreignField": "name",
+                "as": "actor_info",
+            }
+        },
+        {
+            "$project": {
+                "_id": 0,
+                "actor_name": "$_id",
+                "is_active": {
+                    "$ifNull": [{"$arrayElemAt": ["$actor_info.is_active", 0]}, True]
+                },
+                "total_movies": 1,
+                "impact_score": {"$round": ["$impact_score", 3]},
+                "decades": 1,
+                "genres": 1,
+                "directors": 1,
+                "cast": 1,
+            }
+        },
+    ]
+
+
+def build_user_wrapped_pipeline(username: str) -> List[Dict[str, Any]]:
+    """
+    Concise MongoDB aggregation pipeline (without $facet) for Requirement 8:
+    joins user reviews with movies and groups totals, average likes, and
+    raw genres/actors/directors for lightweight top-N calculation in Python.
+    """
+    return [
+        {"$match": {"owner.username": username}},
+        {
+            "$lookup": {
+                "from": "movies",
+                "localField": "movie.id",
+                "foreignField": "_id",
+                "as": "movie_doc",
+            }
+        },
+        {"$unwind": {"path": "$movie_doc", "preserveNullAndEmptyArrays": True}},
+        {
+            "$group": {
+                "_id": username,
+                "total_reviews": {"$sum": 1},
+                "total_ratings": {
+                    "$sum": {"$cond": [{"$ne": ["$rating", None]}, 1, 0]}
+                },
+                "avg_likes_per_review": {"$avg": {"$ifNull": ["$likes", 0]}},
+                "genres": {"$push": "$movie_doc.genres"},
+                "actors": {"$push": "$movie_doc.cast.name"},
+                "directors": {"$push": "$movie_doc.directors.name"},
+            }
+        },
+        {
+            "$project": {
+                "_id": 0,
+                "username": "$_id",
+                "total_reviews": 1,
+                "total_ratings": 1,
+                "avg_likes_per_review": {"$round": ["$avg_likes_per_review", 2]},
+                "genres": 1,
+                "actors": 1,
+                "directors": 1,
+            }
+        },
+    ]
 
 
 def actor_impact_analysis(*args: Any, **kwargs: Any) -> MongoQueryResult:
