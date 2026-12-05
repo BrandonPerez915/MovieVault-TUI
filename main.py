@@ -100,6 +100,11 @@ def main() -> None:
         if "--status" in args or "--check" in args:
             sys.exit(run_self_diagnostic())
 
+        if "--cli" in args:
+            from cli import main as run_cli_main
+
+            sys.exit(run_cli_main())
+
         app = MovieVaultApp()
         app.run()
     finally:
