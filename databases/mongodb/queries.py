@@ -103,6 +103,12 @@ class MoviesRepository:
         """Formats a MongoDB movie document into a standardized movie dictionary."""
         row: Dict[str, Any] = {
             "movie_title": document.get("title", ""),
+            "director": [
+                d.get("name", "") for d in document.get("directors", [])
+            ],
+            "actors": [
+                a.get("name", "") for a in document.get("cast", [])
+            ],
             "release_year": int(document.get("release_year") or 0),
             "avg_rating": round(float(document.get("rating") or 0.0), 2),
             "_movie_id": str(document.get("_id", "")),
@@ -281,6 +287,8 @@ class MoviesRepository:
             skip = max(0, (page - 1) * page_size)
             projection: Dict[str, Any] = {
                 "title": 1,
+                "directors": 1,
+                "cast": 1,
                 "release_year": 1,
                 "rating": 1,
                 "poster_url": 1,
